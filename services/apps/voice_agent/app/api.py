@@ -260,6 +260,49 @@ async def upload_recording(
     return serialize_recording(row)
 
 
+#: What a CRM `review_status` means for a recording's `crm_status`.
+#:
+#: `None` is "acknowledge and change nothing". A status that is absent from
+#: this map entirely is also left alone -- deliberately, because the previous
+#: version mapped everything it did not recognise onto "pending_approval",
+#: which meant a garbled or out-of-order delivery could show an applied
+#: referral as still awaiting review.
+CRM_STATUS_MAP: dict[str, str | None] = {
+    "APPLIED": "sent",
+    "REJECTED": "rejected",
+    "APPLY_FAILED": "failed",
+    # Decided, but the CRM has not carried it out yet; still waiting here too.
+    "APPROVED": "pending_approval",
+    "PENDING_REVIEW": "pending_approval",
+    # Nothing was proposed, so there is nothing for this call to be waiting on.
+    "NOT_REQUIRED": None,
+}
+
+#: States that mean the CRM has finished with a submission. Never overwritten
+#: by a later "still waiting" callback. The vocabulary is `Recording.crm_status`
+#: in models.py; "none" and "skipped" are absent because nothing was submitted
+#: for them, so a decision arriving later is news rather than a regression.
+#:
+#: `crm_sync._submission_outcome` already warns about the same failure in the
+#: other direction: treating an old acknowledgement as "pending_approval"
+#: files a record that genuinely exists as waiting for an approval nobody will
+#: ever be asked for -- "silent, and only visible once somebody wonders why the
+#: queue never empties".
+CRM_DECIDED = frozenset({"sent", "rejected", "failed"})
+
+
+def _secret_matches(presented: str, expected: str) -> bool:
+    """Constant-time comparison of the shared callback secret.
+
+    Compared as bytes, not as str: `hmac.compare_digest` rejects a str holding
+    any non-ASCII character with a TypeError, so comparing the header directly
+    turned a malformed request into a 500 and made the endpoint look broken
+    rather than simply unauthorised. Encoding both sides first compares bytes,
+    which carries no such restriction and is still constant time.
+    """
+    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+
+
 @router.post("/crm-callback", status_code=status.HTTP_204_NO_CONTENT)
 async def crm_callback(
     body: dict,
@@ -281,7 +324,7 @@ async def crm_callback(
     must fail closed.
     """
     expected = settings.crm_callback_secret
-    if not expected or not hmac.compare_digest(x_callback_secret, expected):
+    if not expected or not _secret_matches(x_callback_secret, expected):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bad callback secret")
 
     ext_id = (body.get("external_ref") or "").strip()
@@ -291,19 +334,43 @@ async def crm_callback(
     r = await session.scalar(select(Recording).where(Recording.ext_id == ext_id))
     if not r:
         # Not an error worth retrying: the CRM holds submissions from both
-        # agents and only one of them owns any given ext_id.
+        # agents and only one of them owns any given ext_id. Acknowledged so
+        # the CRM marks it delivered and stops retrying something that will
+        # never match here.
+        log.info("crm callback: no recording for ext_id=%s, acknowledged", ext_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     review_status = (body.get("review_status") or "").upper()
-    if review_status == "APPLIED":
-        r.crm_status = "sent"
+    if review_status not in CRM_STATUS_MAP:
+        # Acknowledged but ignored. Writing a guessed state here is how a call
+        # the CRM actually applied ends up displayed as still awaiting
+        # approval: the previous version sent every unrecognised status to
+        # "pending_approval", including on a duplicate delivery.
+        log.warning(
+            "crm callback: unrecognised review_status for ext_id=%s, no change",
+            ext_id,
+        )
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    target = CRM_STATUS_MAP[review_status]
+    if target is None:
+        # A decision the CRM has not taken yet, or one with nothing to convey.
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    if target == "pending_approval" and r.crm_status in CRM_DECIDED:
+        # Out of order, or a duplicate of an older callback. A call that has
+        # been applied or refused must not walk backwards to awaiting-review
+        # because a retry arrived late.
+        log.info(
+            "crm callback: ext_id=%s already %s, not reverting to pending",
+            ext_id,
+            r.crm_status,
+        )
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    # Idempotent: the same callback delivered twice writes the same value.
+    r.crm_status = target
+    if target == "sent":
         r.crm_reference = body.get("applied_reference") or r.crm_reference
-    elif review_status == "REJECTED":
-        r.crm_status = "rejected"
-    elif review_status in ("APPLY_FAILED",):
-        r.crm_status = "failed"
-    else:
-        r.crm_status = "pending_approval"
 
     await session.commit()
     log.info("crm callback ext_id=%s -> %s", ext_id, r.crm_status)

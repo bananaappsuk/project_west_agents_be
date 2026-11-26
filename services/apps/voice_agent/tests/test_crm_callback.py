@@ -120,16 +120,157 @@ class TestItRecordsTheDecision:
         )
         assert recording.crm_reference == "PW-A-2026-0001"
 
-    async def test_an_unknown_status_is_treated_as_still_waiting(self):
-        """Never guess that something was created. An ack this agent does not
-        recognise means the CRM knows something it does not, and the safe
-        reading is that the decision has not been taken."""
+    async def test_an_unknown_status_changes_nothing(self):
+        """Never guess -- in either direction.
+
+        This used to set `pending_approval` for any status it did not
+        recognise, reasoning that the safe reading of an unfamiliar ack is
+        that no decision has been taken. Half of that still holds: an unknown
+        status must never be read as success. But applying it to a recording
+        the CRM has already told us was APPLIED is equally a guess, and it
+        retracts something we were told plainly.
+
+        It also stopped being theoretical once the CRM gained a retry sweep.
+        Re-delivery means duplicate and late callbacks are now expected
+        traffic, and under the old rule one malformed retry could show a real
+        referral as still awaiting review.
+        """
         recording = a_recording(crm_status="sent")
         session = FakeSession(recording)
         await crm_callback(
             body(review_status="SOMETHING_NEW"), x_callback_secret=SECRET, session=session
         )
+        assert recording.crm_status == "sent"
+        assert not session.committed
+
+    async def test_an_unknown_status_does_not_invent_success(self):
+        """The half of the old rule that was right."""
+        recording = a_recording(crm_status="pending_approval")
+        session = FakeSession(recording)
+        await crm_callback(
+            body(review_status="SOMETHING_NEW"), x_callback_secret=SECRET, session=session
+        )
         assert recording.crm_status == "pending_approval"
+
+    async def test_nothing_proposed_is_acknowledged_without_a_change(self):
+        """NOT_REQUIRED is a contact that asked for nothing -- a wrong number.
+        No decision is pending on it, so it is not awaiting approval either."""
+        recording = a_recording(crm_status="not_submitted")
+        session = FakeSession(recording)
+        response = await crm_callback(
+            body(review_status="NOT_REQUIRED"), x_callback_secret=SECRET, session=session
+        )
+        assert response.status_code == 204
+        assert recording.crm_status == "not_submitted"
+        assert not session.committed
+
+
+class TestDuplicateAndLateDelivery:
+    """The CRM retries undelivered callbacks, so the same decision can arrive
+    more than once and an older one can arrive after a newer one."""
+
+    @pytest.mark.parametrize(
+        "review_status,expected",
+        [("APPLIED", "sent"), ("REJECTED", "rejected"), ("APPLY_FAILED", "failed")],
+    )
+    async def test_the_same_decision_twice_is_idempotent(self, review_status, expected):
+        recording = a_recording()
+        for _ in range(2):
+            session = FakeSession(recording)
+            await crm_callback(
+                body(review_status=review_status),
+                x_callback_secret=SECRET,
+                session=session,
+            )
+        assert recording.crm_status == expected
+
+    async def test_a_repeated_approval_keeps_the_first_reference(self):
+        recording = a_recording()
+        session = FakeSession(recording)
+        await crm_callback(body(), x_callback_secret=SECRET, session=session)
+        session = FakeSession(recording)
+        await crm_callback(
+            body(applied_reference=None), x_callback_secret=SECRET, session=session
+        )
+        assert recording.crm_reference == "PW-R-2026-0123"
+
+    @pytest.mark.parametrize("decided", ["sent", "rejected", "failed"])
+    @pytest.mark.parametrize("late", ["PENDING_REVIEW", "APPROVED"])
+    async def test_a_late_still_waiting_callback_never_reverts_a_decision(
+        self, decided, late
+    ):
+        """A retry of an older callback must not walk a finished submission
+        backwards. This is the case the retry sweep makes likely."""
+        recording = a_recording(crm_status=decided)
+        session = FakeSession(recording)
+        response = await crm_callback(
+            body(review_status=late), x_callback_secret=SECRET, session=session
+        )
+        assert response.status_code == 204
+        assert recording.crm_status == decided
+        assert not session.committed
+
+    async def test_still_waiting_does_apply_to_an_undecided_call(self):
+        """The guard above is about not reverting, not about ignoring."""
+        recording = a_recording(crm_status="not_submitted")
+        session = FakeSession(recording)
+        await crm_callback(
+            body(review_status="APPROVED"), x_callback_secret=SECRET, session=session
+        )
+        assert recording.crm_status == "pending_approval"
+
+
+class TestTheSecretComparison:
+    async def test_a_non_ascii_secret_is_refused_not_a_crash(self):
+        """`hmac.compare_digest` raises TypeError on a str holding any
+        non-ASCII character. Comparing the header directly turned a malformed
+        request into a 500, which reads as "the endpoint is broken" rather
+        than "you are not authorised"."""
+        session = FakeSession(a_recording())
+        with pytest.raises(HTTPException) as caught:
+            await crm_callback(
+                body(), x_callback_secret="nope-éè", session=session
+            )
+        assert caught.value.status_code == 401
+        assert not session.committed
+
+    async def test_a_secret_of_a_different_length_is_refused(self):
+        session = FakeSession(a_recording())
+        with pytest.raises(HTTPException) as caught:
+            await crm_callback(body(), x_callback_secret=SECRET[:-1], session=session)
+        assert caught.value.status_code == 401
+
+    async def test_the_right_secret_is_accepted(self):
+        recording = a_recording()
+        session = FakeSession(recording)
+        await crm_callback(body(), x_callback_secret=SECRET, session=session)
+        assert session.committed
+
+
+class TestItCreatesNothing:
+    """The endpoint may change one recording's CRM state and nothing else: it
+    creates no recording, and it starts no workflow run."""
+
+    async def test_an_unknown_reference_adds_nothing(self):
+        session = FakeSession(None)
+        await crm_callback(body(), x_callback_secret=SECRET, session=session)
+        assert not session.committed
+        assert not hasattr(session, "added")
+
+    async def test_the_handler_never_starts_a_workflow(self, monkeypatch):
+        """A callback is an inbound fact, not a reason to run a workflow. If
+        this ever started one, a CRM rejection would re-analyse the call."""
+        from app import orchestration
+
+        def explode(*_a, **_k):
+            raise AssertionError("the callback must not start a workflow")
+
+        monkeypatch.setattr(orchestration, "start_intake", explode)
+        monkeypatch.setattr(orchestration, "start_retry", explode)
+        recording = a_recording()
+        session = FakeSession(recording)
+        await crm_callback(body(), x_callback_secret=SECRET, session=session)
+        assert recording.crm_status == "sent"
 
 
 class TestItIsQuietAboutWhatIsNotOurs:
