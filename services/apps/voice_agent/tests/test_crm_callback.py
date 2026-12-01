@@ -247,6 +247,47 @@ class TestTheSecretComparison:
         assert session.committed
 
 
+class TestItCoversEveryStatusTheCrmCanSend:
+    """The map has to be exhaustive over the CRM's own enum.
+
+    Written as a literal because the CRM is a separate service and this
+    package cannot import `app.core.enums.IntakeReviewStatus` from it. If the
+    CRM adds a status, this fails and somebody decides what it means here
+    instead of the endpoint quietly doing nothing with it.
+
+    Source of truth: pw-crm-be `app/core/enums.py`, class IntakeReviewStatus.
+    """
+
+    CRM_REVIEW_STATUSES = frozenset(
+        {
+            "NOT_REQUIRED",
+            "PENDING_REVIEW",
+            "APPROVED",
+            "APPLIED",
+            "REJECTED",
+            "APPLY_FAILED",
+        }
+    )
+
+    async def test_every_crm_status_is_mapped(self):
+        from app.api import CRM_STATUS_MAP
+
+        missing = self.CRM_REVIEW_STATUSES - set(CRM_STATUS_MAP)
+        assert not missing, f"the CRM can send these and we would ignore them: {missing}"
+
+    async def test_nothing_is_mapped_that_the_crm_cannot_send(self):
+        from app.api import CRM_STATUS_MAP
+
+        extra = set(CRM_STATUS_MAP) - self.CRM_REVIEW_STATUSES
+        assert not extra, f"mapped but not a CRM status: {extra}"
+
+    async def test_only_applied_is_treated_as_success(self):
+        """The one mapping that must never widen by accident."""
+        from app.api import CRM_STATUS_MAP
+
+        assert [k for k, v in CRM_STATUS_MAP.items() if v == "sent"] == ["APPLIED"]
+
+
 class TestItCreatesNothing:
     """The endpoint may change one recording's CRM state and nothing else: it
     creates no recording, and it starts no workflow run."""
