@@ -53,6 +53,15 @@ ROUTES: list[tuple[str, str]] = sorted(
         # gateway and every approval silently fails to reach the agent.
         ("/crm-callback", settings.mail_agent_url),
         ("/voice", settings.voice_agent_url),   # all voice-agent endpoints: /voice/recordings, /voice/settings, …
+        # The report agent's drafting endpoints: /reports/drafts and
+        # /reports/capabilities.
+        #
+        # Only drafting. The report itself -- its status, its versions, its
+        # QA, its release -- lives in the CRM and is reached through the CRM's
+        # own API, not through here. An entry that routed a report *decision*
+        # to an agent service would be a second path to a decision a person is
+        # supposed to take.
+        ("/reports", settings.report_agent_url),
         ("/agents", settings.agent_factory_url),  # /agents/{app}/{key}/invoke
     ],
     key=lambda kv: len(kv[0]),
