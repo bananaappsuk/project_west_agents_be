@@ -1,0 +1,20 @@
+fastapi>=0.110
+pyjwt[crypto]>=2.8
+pydantic-settings>=2.2
+uvicorn[standard]>=0.27
+sqlalchemy[asyncio]>=2.0
+asyncpg>=0.29
+cryptography>=42.0
+httpx>=0.27
+apscheduler>=3.10
+python-multipart>=0.0.9
+
+# Drafting the report itself. The centre works in Word -- the Report
+# Management pack has the supervisor completing a Word observation template
+# and this agent drafting in Word -- so the draft a supervisor opens has to be
+# a Word document and not text in a field.
+#
+# No PDF library here, deliberately. The released PDF is produced by the CRM
+# at release, from the approved text, and an agent that could also produce one
+# would be a second way to make the document a court receives.
+python-docx>=1.1
