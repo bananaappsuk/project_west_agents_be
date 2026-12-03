@@ -51,6 +51,14 @@ class Recording(Base):
     # Null for S3/upload sources (their `ext_id` already doubles as the storage key) and for
     # recordings synced before this column existed.
     content_uri: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Object key of this call's audio in the archive bucket, set when the audio
+    # was kept rather than discarded (see app/archive.py). NULL means there is
+    # no stored copy -- archiving was off, the upload failed, or the call
+    # predates it -- and playback then falls back to re-fetching from the
+    # source, exactly as it did before the archive existed. Independent of
+    # `source_type`: a RingCentral call keeps source_type="bt_cloud" whether or
+    # not a copy of its audio also sits in the bucket.
+    audio_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     # The transcript split by speaker: [{speaker, role, start, end, text}, ...].
     # Display only. `transcript` stays the record -- these segments come from a
     # second pass and exist to make a call readable, not to restate it. NULL for

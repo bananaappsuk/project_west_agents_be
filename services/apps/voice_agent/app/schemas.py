@@ -68,7 +68,12 @@ def serialize_recording(r: Recording) -> dict:
         "intent": r.intent,
         "crmStatus": r.crm_status,
         "crmReference": r.crm_reference,
-        "audioAvailable": r.source_type == "s3" or (r.source_type == "bt_cloud" and bool(r.content_uri)),
+        # An archived copy makes a recording playable whatever its source was,
+        # so it is checked first; the rest is the pre-archive rule, which still
+        # governs every row with no stored copy.
+        "audioAvailable": bool(r.audio_key)
+        or r.source_type == "s3"
+        or (r.source_type == "bt_cloud" and bool(r.content_uri)),
     }
 
 

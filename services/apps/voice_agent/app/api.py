@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # is the only CRM submission path in this service (AC-5, E-2). agent_client
 # stays for POST /recordings/upload, which analyses an uploaded file and --
 # as it always has -- does not submit it to the CRM.
-from . import agent_client, bt_client, pipeline, s3_client, source_config, transcribe
+from . import agent_client, archive, bt_client, pipeline, s3_client, source_config, transcribe
 from .config import settings
 from .db import get_session
 from .deps import require
@@ -191,6 +191,41 @@ async def fetch_recordings(
     return {"status": "started"}
 
 
+@router.post("/recordings/backfill-audio", status_code=status.HTTP_202_ACCEPTED)
+async def backfill_recording_audio(
+    background_tasks: BackgroundTasks,
+    limit: int = 50,
+    claims: dict = Depends(require(WRITE)),
+):
+    """Copy audio into the archive for calls synced before archiving existed.
+
+    Runs in the background like a sync: each recording is a download plus an
+    upload, so a batch takes minutes. Re-run it until `stored` stops rising —
+    rows drop out of the query as they are filled in, so it never repeats work.
+
+    Only worth running while RingCentral still holds the originals; calls it has
+    already aged out are counted as skipped and left alone.
+    """
+    if limit < 1 or limit > 500:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "limit must be between 1 and 500"
+        )
+
+    # Checked here as well as in the worker so an operator gets a straight
+    # answer now, rather than a 202 followed by silence and a line in the log.
+    arc = archive.load()
+    if not arc.configured:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            arc.reason or "archiving is not configured",
+        )
+    if pipeline.is_backfilling():
+        raise HTTPException(status.HTTP_409_CONFLICT, "a backfill is already in progress")
+
+    background_tasks.add_task(pipeline.backfill_audio, limit)
+    return {"status": "started", "limit": limit}
+
+
 @router.post("/recordings/upload")
 async def upload_recording(
     file: UploadFile = File(...),
@@ -201,33 +236,55 @@ async def upload_recording(
 ):
     """Hand the agent an audio file directly instead of waiting on the cron sync.
     Reuses the same transcription + analysis steps the BT Cloud/S3 pipeline uses.
-    `save_audio` opts into keeping the file (in the already-configured S3-compatible
-    bucket) for playback afterward — the default mirrors the rest of the product's
-    discard-after-transcribe policy, so BT-Cloud-style recordings with no playback."""
+    `save_audio` opts into keeping the file for playback afterward — the default
+    mirrors the rest of the product's discard-after-transcribe policy.
+
+    It prefers the archive bucket (app/archive.py), which is where synced calls
+    now keep their audio too, so an uploaded file and a RingCentral call end up
+    in the same place. Where archiving is not configured it falls back to the
+    older behaviour of writing into the S3 *source* bucket, which is only
+    possible when the deployment reads its recordings from one.
+
+    Unlike the sync pipeline, a failure here is reported rather than swallowed:
+    somebody ticked a box and is waiting to hear whether it worked."""
     audio = await file.read()
     content_type = file.content_type or "audio/mpeg"
     transcript, segments = await run_in_threadpool(transcribe.transcribe_detailed, audio, content_type)
 
     source_type, ext_id = "upload", str(uuid.uuid4())
+    audio_key: str | None = None
     if save_audio:
-        src = source_config.load()
-        if src.source_type != source_config.S3 or not src.configured:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
-                "saving audio needs S3-compatible storage configured in the "
-                "environment (VOICE_SOURCE_TYPE=s3 with S3_BUCKET and keys)",
+        arc = archive.load()
+        if arc.configured:
+            audio_key = await run_in_threadpool(
+                archive.store_recording, ext_id, audio, content_type
             )
-        ext = "wav" if "wav" in content_type else "mp3"
-        key = f"uploads/{ext_id}.{ext}"
-        try:
-            await run_in_threadpool(
-                s3_client.upload_object,
-                key=key, body=audio, content_type=content_type,
-                **src.transcribe_creds,
-            )
-        except Exception as exc:
-            raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"could not save audio: {exc}") from exc
-        source_type, ext_id = "s3", key
+            if not audio_key:
+                raise HTTPException(
+                    status.HTTP_502_BAD_GATEWAY,
+                    "could not save audio to the archive bucket — see the service log",
+                )
+        else:
+            src = source_config.load()
+            if src.source_type != source_config.S3 or not src.configured:
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    "saving audio needs storage configured in the environment: "
+                    "either the archive (ARCHIVE_AUDIO_ENABLED with ARCHIVE_BUCKET "
+                    "and keys) or an S3 recording source (VOICE_SOURCE_TYPE=s3 "
+                    "with S3_BUCKET and keys)",
+                )
+            ext = "wav" if "wav" in content_type else "mp3"
+            key = f"uploads/{ext_id}.{ext}"
+            try:
+                await run_in_threadpool(
+                    s3_client.upload_object,
+                    key=key, body=audio, content_type=content_type,
+                    **src.transcribe_creds,
+                )
+            except Exception as exc:
+                raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"could not save audio: {exc}") from exc
+            source_type, ext_id = "s3", key
 
     caller = file.filename or "Uploaded recording"
     try:
@@ -246,6 +303,7 @@ async def upload_recording(
         caller=caller, phone="", agent="Uploaded",
         call_date=date.today().isoformat(), duration="",
         transcript=transcript or "(no transcript available)",
+        audio_key=audio_key,
         transcript_segments=segments,
         summary=a.get("summary", ""), category=a.get("category") or "unclassified",
         flags=list(a.get("flags") or []),
@@ -433,7 +491,19 @@ async def _fetch_recording_audio(r: Recording) -> tuple[bytes, str]:
     Note it keys off the RECORDING's `source_type`, not the currently configured one:
     a row captured from a source the deployment has since moved away from has no
     retrievable audio, and must 404 rather than be fetched with the wrong credentials.
+
+    The archive is tried first and is exempt from that rule: a stored copy is
+    ours, addressed by a key on the row itself, so it stays playable however the
+    deployment's source is configured now. A failure there falls through to the
+    source rather than erroring, because an archive that is temporarily
+    unreachable should not make audio that RingCentral still holds unplayable.
     """
+    if r.audio_key:
+        try:
+            return await run_in_threadpool(archive.fetch, r.audio_key)
+        except Exception as exc:
+            log.warning("archive fetch failed for %s (%s): %s", r.id, r.audio_key, exc)
+
     src = source_config.load()
     if r.source_type != src.source_type or not src.configured:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "audio not available for this recording")
