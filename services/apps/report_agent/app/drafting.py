@@ -131,6 +131,144 @@ class SourceFacts:
     service_user: str | None = None
 
 
+# ── identifiers, for checking the text against the authorised record ────────
+#
+# The pack asks the agent to check "Case ID, requester and service user
+# information against authorised referral/contract records". Until now the
+# facts were only tested for *presence* -- "we had nothing to check against"
+# -- and never compared with what the supervisor actually wrote. A report
+# naming the wrong case is the failure that check exists to catch, and it
+# passed silently.
+#
+# Rules, not a model, for the reason the whole of this module gives: a model
+# asked to draft will write smoothly around a contradiction, and these are
+# what notice that it did. Each one flags and never edits. A supervisor may
+# have had a good reason to name another case, and the agent is not the one
+# to decide that.
+
+#: A Project West reference as the CRM issues them: PW-2026-0003 for a case,
+#: PW-M-000082 for a session. Deliberately narrow -- a loose pattern would
+#: match any capitalised token with a hyphen and flag half the prose.
+#: Both shapes in one alternation, each fully specified. An earlier version
+#: used an optional letter and an optional hyphen, which made `PW-2026-0003`
+#: match as `PW-2026` -- so the *correct* reference was reported as a
+#: contradiction. A pattern that cries wolf on the right answer is worse than
+#: no pattern: it teaches a coordinator to dismiss the flag.
+REFERENCE_PATTERN = re.compile(r"\bPW-(?:\d{4}-\d{3,}|[A-Z]-\d{3,})\b")
+
+#: An authority named in prose: a capitalised name ending in one of these.
+#: "the court" and "social services" are not matched on purpose -- they name
+#: nobody, so they cannot contradict anybody.
+AUTHORITY_PATTERN = re.compile(
+    r"\b((?:[A-Z][\w'-]+\s+){0,3}"
+    r"(?:Family\s+Court|County\s+Court|Court|Council|Local\s+Authority))\b"
+)
+
+#: How a report names the family it is about: "the Okafor family".
+#: `the` and `family` match either case -- a sentence starts with "The" --
+#: while the surname between them must still be capitalised, which is what
+#: keeps "the whole family" and "the wider family" out of it.
+FAMILY_PATTERN = re.compile(r"\b[Tt]he\s+([A-Z][\w'-]+)\s+[Ff]amily\b")
+
+
+def _agrees(found: str, authorised: str) -> bool:
+    """Whether a name in the prose and the authorised one are the same thing.
+
+    Containment either way, case-insensitively. "Family Court" inside
+    "Harrow Family Court" is the same court said shorter, and flagging it
+    would teach a coordinator to ignore these. Two different place names are
+    not contained in one another, which is the case worth raising.
+    """
+    a = " ".join(found.lower().split())
+    b = " ".join(authorised.lower().split())
+    return a in b or b in a
+
+
+def _identifier_mismatches(
+    observations: dict[str, str | None], facts: SourceFacts
+) -> list[Gap]:
+    """Identifiers in the supervisor's text that the authorised record denies.
+
+    One gap per distinct contradicting value, not one per occurrence: a
+    reference written four times is one conversation to have.
+    """
+    gaps: list[Gap] = []
+
+    authorised_refs = {
+        value.strip().upper()
+        for value in (facts.case_reference, facts.session_reference)
+        if value and value.strip()
+    }
+    seen: set[str] = set()
+
+    for value in observations.values():
+        if not value:
+            continue
+        for sentence in _sentences(value):
+            # 1. A case or session reference that is not this session's.
+            #    Only checked when there is something authorised to check
+            #    against; with nothing supplied the absence gap above already
+            #    says so, and a second gap would say it twice.
+            if authorised_refs:
+                for found in REFERENCE_PATTERN.findall(sentence):
+                    token = found.strip().upper()
+                    if token in authorised_refs or token in seen:
+                        continue
+                    seen.add(token)
+                    gaps.append(
+                        Gap(
+                            kind="UNCERTAIN_FACT",
+                            detail=(
+                                f'This names "{found}", but the authorised record for '
+                                f"this session is {', '.join(sorted(authorised_refs))}. "
+                                "Check it is the right case before this goes anywhere."
+                            ),
+                            excerpt=sentence[:1000],
+                        )
+                    )
+
+            # 2. An authority that is not the one the report is for.
+            if facts.requester:
+                for found in AUTHORITY_PATTERN.findall(sentence):
+                    name = " ".join(found.split())
+                    key = f"authority:{name.lower()}"
+                    if key in seen or _agrees(name, facts.requester):
+                        continue
+                    seen.add(key)
+                    gaps.append(
+                        Gap(
+                            kind="UNCERTAIN_FACT",
+                            detail=(
+                                f'This names "{name}", but the report is prepared for '
+                                f'"{facts.requester}". One of the two is wrong, and a '
+                                "report sent to the wrong authority cannot be recalled."
+                            ),
+                            excerpt=sentence[:1000],
+                        )
+                    )
+
+            # 3. A different family than the one this session is about.
+            if facts.service_user:
+                for found in FAMILY_PATTERN.findall(sentence):
+                    key = f"family:{found.lower()}"
+                    if key in seen or _agrees(found, facts.service_user):
+                        continue
+                    seen.add(key)
+                    gaps.append(
+                        Gap(
+                            kind="UNCERTAIN_FACT",
+                            detail=(
+                                f'This refers to the {found} family, but this session '
+                                f'is recorded against "{facts.service_user}". Check '
+                                "the account has not been written for another family."
+                            ),
+                            excerpt=sentence[:1000],
+                        )
+                    )
+
+    return gaps
+
+
 @dataclass
 class Draft:
     """The result of one pass."""
@@ -226,6 +364,10 @@ def find_gaps(
                 ),
             )
         )
+
+    # 2b. Identifiers the text contradicts. The checks above establish that
+    #     something was supplied; these are the ones that compare it.
+    gaps.extend(_identifier_mismatches(observations, facts))
 
     # 3. Wording a person should judge. Flagged, never rewritten: "the child
     #    seemed tired" may be exactly right, and the agent is not the one to
