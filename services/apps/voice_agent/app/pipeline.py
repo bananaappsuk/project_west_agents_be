@@ -18,7 +18,7 @@ from sqlalchemy import update as sa_update
 # agent_client and crm_sync are deliberately absent: the workflow is the only
 # caller of either, and an import here would be the first step back towards a
 # second submission path (AC-5, E-2).
-from . import bt_client, s3_client, source_config
+from . import archive, bt_client, s3_client, source_config
 from .config import settings
 from .db import SessionLocal
 from .models import AgentRun, Notification, Recording
@@ -70,6 +70,100 @@ _STUCK_PENDING_AFTER = timedelta(minutes=10)
 
 def is_running() -> bool:
     return _running
+
+
+#: Separate from `_running`: a backfill reads old rows and a sync writes new
+#: ones, so they do not conflict, but two backfills at once would download the
+#: same calls twice for nothing.
+_backfilling = False
+
+
+def is_backfilling() -> bool:
+    return _backfilling
+
+
+async def backfill_audio(limit: int = 50) -> dict[str, int]:
+    """Copy audio for calls that were synced before the archive existed.
+
+    Only touches rows with no stored copy that still carry a `content_uri`,
+    newest first — those are the ones RingCentral is most likely to still hold.
+    Safe to run repeatedly: a row stops matching once its `audio_key` is set, so
+    successive runs work through the backlog instead of repeating it.
+
+    This window is not permanent. Once RingCentral's own retention expires there
+    is nothing left to copy, which is why this exists as a job to run now rather
+    than a setting to turn on later.
+    """
+    global _backfilling
+    if _backfilling:
+        raise RuntimeError("a backfill is already in progress")
+
+    cfg = archive.load()
+    if not cfg.configured:
+        raise LookupError(cfg.reason or "archiving is not configured")
+
+    src = source_config.load()
+    if src.source_type != source_config.BT_CLOUD or not src.configured:
+        raise LookupError(
+            "backfill re-fetches from RingCentral, which needs a configured "
+            f"BT Cloud source (current source: {src.source_type})"
+        )
+
+    _backfilling = True
+    stored = failed = 0
+    try:
+        # Short read-only txn: ids only, no connection held across the downloads
+        # that follow. Each call is a network round trip plus an upload, so a
+        # batch of 50 can run for minutes.
+        async with SessionLocal() as s:
+            rows = (
+                await s.execute(
+                    select(Recording.id, Recording.ext_id, Recording.content_uri)
+                    .where(
+                        Recording.audio_key.is_(None),
+                        Recording.content_uri.is_not(None),
+                        Recording.source_type == source_config.BT_CLOUD,
+                    )
+                    .order_by(Recording.created_at.desc())
+                    .limit(limit)
+                )
+            ).all()
+
+        log.info("backfill: %d recording(s) without stored audio", len(rows))
+
+        for rec_id, ext_id, content_uri in rows:
+            try:
+                audio, ctype = await run_in_threadpool(
+                    bt_client.fetch_audio, content_uri=content_uri, **src.creds
+                )
+            except Exception as exc:
+                # Expected for calls RingCentral has already aged out. Logged
+                # and skipped, not retried: the row keeps audio_key NULL and
+                # will be picked up again if it ever becomes fetchable.
+                log.warning("backfill: could not fetch %s: %s", ext_id, exc)
+                failed += 1
+                continue
+
+            key = await run_in_threadpool(archive.store_recording, ext_id, audio, ctype)
+            if not key:
+                failed += 1
+                continue
+
+            # One short txn per recording, so an interrupted backfill keeps
+            # every copy it has already made rather than rolling the batch back.
+            async with SessionLocal() as s:
+                await s.execute(
+                    sa_update(Recording)
+                    .where(Recording.id == rec_id)
+                    .values(audio_key=key)
+                )
+                await s.commit()
+            stored += 1
+    finally:
+        _backfilling = False
+
+    log.info("backfill complete — %d stored, %d skipped", stored, failed)
+    return {"stored": stored, "failed": failed, "examined": len(rows)}
 
 
 async def fetch_and_process(count: int, *, sweep: bool = False) -> list[str]:
@@ -200,6 +294,18 @@ async def _run(count: int, sweep: bool, run_id: str) -> list[str]:
     creds = cfg.creds
     transcribe_creds = cfg.transcribe_creds
 
+    # Keep a copy of the audio, if archiving is configured. Only for BT Cloud /
+    # RingCentral: an S3-sourced recording is already a durable object in a
+    # bucket, so copying it to another one would store the same bytes twice and
+    # leave two keys to keep in step. `store_recording` never raises and returns
+    # None when archiving is off, so this costs nothing when unused.
+    archive_cfg = archive.load()
+    archive_hook = None
+    if source_type != source_config.S3 and archive_cfg.enabled:
+        if archive_cfg.configured:
+            log.info("fetch: archiving audio to %s", archive_cfg.describe())
+        archive_hook = archive.store_recording
+
     # 2) list metadata from the source — NO DB connection held, NO audio download yet.
     # Downloading + transcribing happens below, in step 3.5, and only for recordings this
     # org doesn't already have — a call already synced before is never re-downloaded or
@@ -245,8 +351,14 @@ async def _run(count: int, sweep: bool, run_id: str) -> list[str]:
     async def fill_transcript(m: dict) -> dict:
         if m.get("transcript"):
             return m
+        # `on_audio` only where the source supports it (bt_client). Passed as a
+        # kwarg rather than folded into transcribe_creds, which holds credentials
+        # and nothing else.
+        extra = {"on_audio": archive_hook} if archive_hook is not None else {}
         async with transcribe_sem:
-            m["transcript"] = await run_in_threadpool(transcribe_fn, m, **transcribe_creds)
+            m["transcript"] = await run_in_threadpool(
+                transcribe_fn, m, **transcribe_creds, **extra
+            )
             return m
 
     fresh = await asyncio.gather(*(fill_transcript(m) for m in fresh))
@@ -277,6 +389,10 @@ async def _run(count: int, sweep: bool, run_id: str) -> list[str]:
                 ext_id=m["ext_id"], source_type=source_type, caller=m["caller"], phone=m["phone"],
                 agent=m["agent"], call_date=m["date"], duration=m["duration"],
                 transcript=m["transcript"], content_uri=m.get("content_uri"),
+                # Set by the archive hook in step 3.5; absent when archiving is
+                # off or the upload failed, which playback handles by falling
+                # back to the source.
+                audio_key=m.get("audio_key"),
                 transcript_segments=m.get("transcript_segments"),
                 status="new", analysis_status="pending",
             )

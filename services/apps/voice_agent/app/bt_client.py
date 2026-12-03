@@ -28,6 +28,7 @@ import base64
 import logging
 import random
 import time
+from collections.abc import Callable
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlsplit
@@ -220,9 +221,25 @@ def list_latest(count: int, *, endpoint: str, client_id: str, client_secret: str
     return _fetch_demo(count)
 
 
-def transcribe_one(item: dict, *, endpoint: str, client_id: str, client_secret: str, jwt: str) -> str:
+def transcribe_one(
+    item: dict,
+    *,
+    endpoint: str,
+    client_id: str,
+    client_secret: str,
+    jwt: str,
+    on_audio: Callable[[str, bytes, str], str | None] | None = None,
+) -> str:
     """Download and transcribe a single recording — only called for items `list_latest`
-    didn't already provide a transcript for (i.e. never for already-known/demo items)."""
+    didn't already provide a transcript for (i.e. never for already-known/demo items).
+
+    `on_audio(ext_id, audio, content_type)` is offered the bytes before they go
+    to the transcriber, and returns a storage key or None. This is the one
+    moment the audio exists in this process; without a hook here the only way
+    to keep a copy would be to download every recording a second time. It stays
+    a callback rather than an import so this module keeps knowing nothing about
+    where audio is stored — see app/archive.py.
+    """
     content_uri = item.get("content_uri")
     if not content_uri:
         return "(no transcript available)"
@@ -232,6 +249,18 @@ def transcribe_one(item: dict, *, endpoint: str, client_id: str, client_secret: 
             server, client_id, client_secret, jwt,
             lambda token: _download_recording(token, content_uri),
         )
+        # Before transcription, not after: transcription is the step most likely
+        # to fail (a long call, a flaky STT API), and a call whose audio was kept
+        # can be re-transcribed later, while one whose audio was dropped cannot.
+        # Guarded separately so a hook that misbehaves cannot cost us a transcript.
+        if on_audio is not None:
+            try:
+                key = on_audio(item.get("ext_id") or "", audio, ctype)
+                if key:
+                    # Rides back on the item, the same way segments do below.
+                    item["audio_key"] = key
+            except Exception as exc:
+                log.warning("archiving audio failed for call %s: %s", item.get("ext_id"), exc)
         # Segments ride back on the item: the pipeline already carries each call
         # through as this dict, and this keeps the return value a plain string
         # for every existing caller.

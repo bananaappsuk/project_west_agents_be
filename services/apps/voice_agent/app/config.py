@@ -39,6 +39,32 @@ class Settings(BaseServiceSettings):
     s3_access_key_id: str = ""
     s3_secret_access_key: str = ""
 
+    # ── Audio archive ────────────────────────────────────────────────────────
+    # Where call audio is KEPT, which is a different question from where calls
+    # come FROM. Deliberately not the `s3_*` block above: those point at a
+    # bucket the agent reads as a source, and reusing them would mean switching
+    # archiving on also switched the agent away from RingCentral.
+    # Read only through `archive.load()`. See app/archive.py.
+    #
+    # Off by default, so a deployment that has not thought about where audio
+    # should live keeps the old discard-after-transcribe behaviour rather than
+    # writing somewhere by surprise.
+    #
+    # The switch was briefly kept out of the environment file, so that holding
+    # the credentials could not on its own start writing into a bucket shared
+    # with case documents. That guarded the wrong risk: deliberately configuring
+    # a bucket is not an accident, whereas forgetting one variable during a
+    # deploy is ordinary -- and the result was a service that archived nothing,
+    # reported no error and stayed green. It lives with the credentials now, so
+    # the two travel together.
+    archive_audio_enabled: bool = False
+    archive_endpoint: str = ""                 # blank = AWS default
+    archive_region: str = ""
+    archive_bucket: str = ""
+    archive_prefix: str = "voice/recordings"   # folder within the bucket
+    archive_access_key_id: str = ""
+    archive_secret_access_key: str = ""
+
     # Sync schedule, previously the voice_settings row's cron fields.
     voice_cron_frequency: str = "every6h"      # hourly | every6h | daily
     voice_cron_time: str = "02:00"             # HH:mm, used only by "daily"
