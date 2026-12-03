@@ -352,3 +352,140 @@ class TestTheModelPathIsConstrainedInWriting:
         assert "NotImplementedError" in source
         assert "add no fact that is not in the observations" in source
         assert "safeguarding" in source.lower()
+
+
+class TestItChecksTheTextAgainstTheAuthorisedRecord:
+    """The other half of the ninth problem, and the half that was missing.
+
+    "Check Case ID, requester and service user facts against sources." The
+    facts were being supplied and tested for *presence* -- "we had nothing to
+    check against" -- but never compared with what the supervisor wrote. A
+    report naming the wrong case passed silently, which is the failure the
+    check exists to catch.
+
+    Rules, not a model. Flags, never edits: a supervisor may have had a good
+    reason to name another case, and the agent is not the one to decide that.
+    """
+
+    AUTHORISED = dict(
+        case_reference="PW-2026-0003",
+        session_reference="PW-M-000082",
+        requester="Harrow Family Court",
+        service_user="Okafor",
+    )
+
+    def _gaps(self, text: str):
+        return drafting.find_gaps(
+            _observations(observations=text), _facts(**self.AUTHORISED)
+        )
+
+    def _mismatches(self, text: str):
+        """Only the gaps this class is about, so an unrelated wording flag in
+        the sample text cannot make a test pass or fail by accident."""
+        return [
+            g
+            for g in self._gaps(text)
+            if "authorised record" in g.detail
+            or "prepared for" in g.detail
+            or "recorded against" in g.detail
+        ]
+
+    # ── the identifiers that agree ─────────────────────────────────────────
+    def test_the_right_case_reference_raises_nothing(self):
+        """The regression that matters most.
+
+        A first version of the pattern matched `PW-2026-0003` as `PW-2026`,
+        so the *correct* reference was reported as a contradiction. A check
+        that cries wolf on the right answer is worse than no check: it teaches
+        a coordinator to dismiss the flag.
+        """
+        assert self._mismatches(
+            "The session took place as directed under PW-2026-0003."
+        ) == []
+
+    def test_the_right_session_reference_raises_nothing(self):
+        assert self._mismatches("This account covers PW-M-000082.") == []
+
+    def test_the_authority_named_in_full_raises_nothing(self):
+        assert self._mismatches("Prepared for Harrow Family Court.") == []
+
+    def test_the_authority_named_shorter_raises_nothing(self):
+        """"Family Court" inside "Harrow Family Court" is the same court said
+        shorter. Flagging it would be noise."""
+        assert self._mismatches("The report goes to the Family Court.") == []
+
+    def test_the_right_family_raises_nothing(self):
+        assert self._mismatches("The Okafor family arrived together.") == []
+
+    def test_wording_that_names_nobody_raises_nothing(self):
+        """"the court" and "the whole family" name no one, so they cannot
+        contradict anyone."""
+        assert self._mismatches(
+            "The court was told, and the whole family attended."
+        ) == []
+
+    # ── the identifiers that do not ────────────────────────────────────────
+    def test_a_different_case_reference_is_flagged(self):
+        gaps = self._mismatches("Reviewed under PW-2026-0009 as directed.")
+        assert len(gaps) == 1
+        assert "PW-2026-0009" in gaps[0].detail
+        assert "PW-2026-0003" in gaps[0].detail
+
+    def test_a_different_session_reference_is_flagged(self):
+        gaps = self._mismatches("This account covers PW-M-000999.")
+        assert len(gaps) == 1
+        assert "PW-M-000999" in gaps[0].detail
+
+    def test_a_different_authority_is_flagged(self):
+        gaps = self._mismatches("The report was sent to Camden Family Court.")
+        assert len(gaps) == 1
+        assert "Camden Family Court" in gaps[0].detail
+        assert "Harrow Family Court" in gaps[0].detail
+
+    def test_a_different_family_is_flagged(self):
+        """The account written for another family: the mistake that makes a
+        report evidence about the wrong people."""
+        gaps = self._mismatches("The Silva family settled quickly.")
+        assert len(gaps) == 1
+        assert "Silva" in gaps[0].detail
+        assert "Okafor" in gaps[0].detail
+
+    # ── how it reports ─────────────────────────────────────────────────────
+    def test_a_mismatch_quotes_the_sentence_it_found(self):
+        """A coordinator has to see the passage, not go looking for it."""
+        sentence = "Reviewed under PW-2026-0009 as directed."
+        gaps = self._mismatches(sentence)
+        assert gaps[0].excerpt == sentence
+
+    def test_one_gap_per_value_not_one_per_occurrence(self):
+        """A reference written four times is one conversation to have."""
+        gaps = self._mismatches(
+            "Under PW-2026-0009. Again PW-2026-0009. And PW-2026-0009."
+        )
+        assert len(gaps) == 1
+
+    def test_two_different_wrong_values_are_two_gaps(self):
+        gaps = self._mismatches("Under PW-2026-0009, later PW-2026-0011.")
+        assert len(gaps) == 2
+
+    def test_a_mismatch_is_a_question_and_never_an_edit(self):
+        gaps = self._mismatches("Reviewed under PW-2026-0009.")
+        assert gaps[0].kind == "UNCERTAIN_FACT"
+        for forbidden in ("corrected", "changed to", "replaced", "rewritten"):
+            assert forbidden not in gaps[0].detail.lower()
+
+    # ── when there is nothing to check against ─────────────────────────────
+    def test_with_no_authorised_reference_it_says_so_once(self):
+        """The absence gap already says "nothing to check against". Adding a
+        mismatch gap on top would say it twice, differently."""
+        gaps = drafting.find_gaps(
+            _observations(observations="Reviewed under PW-2026-0009."),
+            _facts(case_reference=None, session_reference=None),
+        )
+        assert any("could not be checked against" in g.detail for g in gaps)
+        assert not any("authorised record for this session" in g.detail for g in gaps)
+
+    def test_the_comparison_needs_no_model_and_no_network(self):
+        source = inspect.getsource(drafting._identifier_mismatches)
+        for forbidden in ("anthropic", "httpx", "requests", "await ", "api_key"):
+            assert forbidden not in source.lower(), forbidden
