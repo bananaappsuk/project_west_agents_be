@@ -50,6 +50,22 @@ class Settings(BaseServiceSettings):
     # `/intake/report-draft`, plus `/intake/attachment` to upload the document
     # first -- and that is the whole of its write surface by design.
     # Architecture row 13: AI does not write CRM business tables.
+    # ── The CRM asking for a draft ──────────────────────────────────────────
+    #
+    # `POST /reports/drafts` is behind a bearer token this service validates
+    # against the platform auth service. The CRM holds no credential there --
+    # it authenticates its own users with Entra and has never had a token for
+    # this audience -- so without a second door a supervisor filling in the
+    # observation form had no way to reach this service at all. That one
+    # missing hop is what stopped the flow being continuous: the drafting pass
+    # had to be started by hand, outside the application.
+    #
+    # So a server-to-server door with a shared secret, exactly as the voice
+    # agent's `/crm-callback` already does it. Unset refuses everything rather
+    # than waving callers through: this endpoint spends model budget and writes
+    # a document into the CRM, so an unconfigured deployment must fail closed.
+    crm_request_secret: str = ""
+
     crm_enabled: bool = False
     crm_base_url: str = "http://localhost:8000/api/v1"
     crm_client_id: str = ""
