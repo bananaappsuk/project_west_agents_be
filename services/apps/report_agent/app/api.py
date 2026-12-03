@@ -9,9 +9,10 @@ supposed to take.
 
 from __future__ import annotations
 
+import hmac
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -61,11 +62,19 @@ def _read(draft: ReportDraft) -> DraftRead:
     )
 
 
-@router.post("/drafts", response_model=DraftRead, status_code=status.HTTP_201_CREATED)
-async def create_draft(
-    payload: DraftRequest,
-    session: AsyncSession = Depends(get_session),
-    claims: dict = Depends(require(SCOPE_DRAFT)),
+def _secret_matches(presented: str, expected: str) -> bool:
+    """Constant-time comparison of the shared request secret.
+
+    Compared as bytes, not as str: `hmac.compare_digest` raises TypeError on a
+    str holding any non-ASCII character, which would turn a malformed header
+    into a 500 and make the endpoint look broken rather than unauthorised.
+    The voice agent's `/crm-callback` learned this the same way.
+    """
+    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+
+
+async def _run_drafting(
+    payload: DraftRequest, session: AsyncSession, claims: dict
 ) -> DraftRead:
     """Draft the report for one sitting, and say what could not be confirmed.
 
@@ -80,6 +89,10 @@ async def create_draft(
     documents `payload` as non-sensitive parameters only, because it is
     persisted on the run, and a handler is expected to load what it needs
     through its own service's data access.
+
+    Shared by both doors onto this capability, so a draft asked for by the CRM
+    and a draft asked for with a bearer token run exactly the same pass. The
+    doors differ in how the caller proves itself and in nothing else.
     """
     record = ReportDraft(
         session_reference=payload.session_reference.strip(),
@@ -135,6 +148,57 @@ async def create_draft(
     # Read back on a fresh session: the handler committed on its own.
     async with SessionLocal() as fresh:
         return _read(await fresh.get(ReportDraft, draft_id))
+
+@router.post("/drafts", response_model=DraftRead, status_code=status.HTTP_201_CREATED)
+async def create_draft(
+    payload: DraftRequest,
+    session: AsyncSession = Depends(get_session),
+    claims: dict = Depends(require(SCOPE_DRAFT)),
+) -> DraftRead:
+    """Ask for a draft with a bearer token from the platform auth service."""
+    return await _run_drafting(payload, session, claims)
+
+
+@router.post(
+    "/drafts/from-crm",
+    response_model=DraftRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_draft_for_crm(
+    payload: DraftRequest,
+    x_request_secret: str = Header(default=""),
+    session: AsyncSession = Depends(get_session),
+) -> DraftRead:
+    """The CRM asking for a draft on a supervisor's behalf.
+
+    The same pass as `POST /drafts`; only the proof differs. The caller is a
+    server, not a signed-in user, and the CRM holds no token for this
+    service's audience -- it authenticates people with Entra and has never had
+    a credential here. Without this door the supervisor's observation form had
+    nowhere to send its work, and the drafting pass had to be started by hand
+    outside the application, which is the one gap that stopped the report
+    journey being continuous.
+
+    An unset secret refuses everything rather than waving callers through.
+    This endpoint spends model budget and writes a document into the CRM, so
+    an unconfigured deployment must fail closed.
+
+    The principal is synthesised rather than read from a token, and it is
+    named: the audit trail says `crm` asked, not that nobody did. It is given
+    the draft scope and nothing else, so this door cannot reach anything the
+    bearer-token door would refuse -- and `service=False`, because
+    `principal_from_claims` grants a service principal outright and a door
+    authenticated by a shared secret should not be the one that gets that.
+    """
+    expected = settings.crm_request_secret
+    if not expected or not _secret_matches(x_request_secret, expected):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bad request secret")
+
+    return await _run_drafting(
+        payload,
+        session,
+        {"sub": "crm", "scope": SCOPE_DRAFT},
+    )
 
 
 @router.post("/drafts/{draft_id}/deliver", response_model=DraftRead)
