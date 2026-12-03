@@ -286,7 +286,65 @@ def _analyze_stub(email: dict) -> MailAnalysis:
 # Voice / call-recording analysis (voice-agent.call)
 # ─────────────────────────────────────────────────────────────────────────────
 
-class CallAnalysis(CrmFields):
+class CallerIdentity(BaseModel):
+    """Who rang, in their own words — the identifiers a case match is made from.
+
+    Kept out of `CrmFields` and mixed into `CallAnalysis` alone, for one reason:
+    `CrmFields` is shared with `MailAnalysis`, so a field added there changes
+    what the Mail Agent asks the model for and what it sends. These are asked
+    for on calls only, so email is left exactly as it was.
+
+    Why they are needed at all: every identifying field on `CrmFields` is
+    documented "only for REFERRAL", and the call prompt below asks for them
+    under the REFERRAL bullet alone. A family ringing about a case they already
+    have was therefore analysed with nothing identifying extracted — which is
+    why a call that did not quote a case number could not be matched to
+    anything. These five are asked for on *every* call, whatever the intent.
+
+    Everything here is what the caller said, not what is true. A transcript
+    mishears names and digits, so these are evidence for a coordinator to
+    confirm, never a fact to file against a case unchecked.
+    """
+
+    caller_name_stated: str = Field(
+        default="",
+        description=(
+            "The caller's own name as they say it in the conversation (not the "
+            "caller-ID name). Empty if they never say it."
+        ),
+    )
+    date_of_birth: str = Field(
+        default="",
+        description=(
+            "A date of birth mentioned for anyone on the call — a child or an "
+            "adult — exactly as spoken. Empty if none is given."
+        ),
+    )
+    contact_number_stated: str = Field(
+        default="",
+        description=(
+            "A phone number the caller gives to be reached on, if spoken aloud. "
+            "Often not the number they are ringing from. Empty if none is given."
+        ),
+    )
+    mentioned_names: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Every other person's name mentioned — children, family members, "
+            "social workers, solicitors. Empty list if none."
+        ),
+    )
+    mentioned_references: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Any reference, code or number quoted that could identify a case or "
+            "a family, copied verbatim — including court and local-authority "
+            "references that are not Project West's own format. Empty list if none."
+        ),
+    )
+
+
+class CallAnalysis(CrmFields, CallerIdentity):
     summary: str = Field(description="One-line summary of what the call was about")
     # Same controlled vocabulary as email (taxonomy.py) — PW classifies both channels
     # into Reference 1 of the capability brief, not into channel-specific categories.
@@ -324,7 +382,106 @@ def analyze_call(call: dict) -> CallAnalysis:
     # family. The reference is decisive: the CRM issued it, so the referral exists.
     if result.intent == "REFERRAL" and _REFERRAL_REF_RE.search(text):
         result.intent = "NONE"
+    _tidy_identity(result, call)
     return result
+
+
+#: Caps on the identity fields. Not validation -- a misheard name is still worth
+#: showing a coordinator -- just a bound, so one confused transcript cannot put a
+#: paragraph where a name goes, or a hundred entries in a list.
+_IDENTITY_MAX_LEN = 150
+_IDENTITY_MAX_ITEMS = 20
+
+
+def _digits(value: str) -> str:
+    """Just the digits, so two renderings of one number compare equal.
+
+    "+44 370 779 3917", "0370 779 3917" and "+443707793917" are the same line
+    written three ways, and which one appears depends on the phone system
+    rather than on anything a caller did.
+    """
+    return re.sub(r"\D", "", value or "")
+
+
+def _tidy_identity(result: CallAnalysis, call: dict | None = None) -> None:
+    """Trim, cap and de-duplicate the extracted identifiers, in place.
+
+    De-duplication ignores case but keeps the first spelling seen: a caller who
+    says a child's name three times should produce one entry, and which of the
+    three the transcript capitalised is not a distinction worth keeping.
+
+    `case_ref` is deliberately NOT touched here. It stays governed by
+    `_find_case_ref` above, because it is the one field the CRM looks up
+    literally -- an unrecognised value there fails at the CRM's door -- whereas
+    `mentioned_references` is read by a person and can hold anything.
+
+    `call` is the record the analysis was run over, needed by the callback-number
+    guard below. It is optional so that the trimming and de-duplication can be
+    exercised on their own; without it a callback number cannot be checked
+    against anything and is therefore dropped, which is the same answer the
+    guard gives to any number it cannot confirm was spoken.
+    """
+    for field in ("caller_name_stated", "date_of_birth", "contact_number_stated"):
+        value = (getattr(result, field, "") or "").strip()
+        setattr(result, field, value[:_IDENTITY_MAX_LEN])
+
+    # ── the callback-number guard ────────────────────────────────────────────
+    #
+    # The prompt opens with "Caller: {caller} ({phone})" as context, and a model
+    # reading it fills `contact_number_stated` from that line instead of from
+    # anything said in the call.
+    #
+    # Measured against 64 real calls, NOT ONE produced a genuine spoken number.
+    # 56 came back character-for-character identical to the number dialled from.
+    # Every one of the remaining 8 was that same number re-rendered -- national
+    # format for international ("+44 7736..." as "07736...") -- and three of
+    # those had digits corrupted in the re-rendering: a duplicated digit, and in
+    # one case 992 written back as 192.
+    #
+    # That last group is why this is a guard and not a tidy-up. A field labelled
+    # "callback number", sitting beside the number the phone system reported,
+    # holding a near-copy of it with one digit wrong, is a number a coordinator
+    # might ring. An empty field costs nothing; a plausible wrong one is a call
+    # to a stranger about a family's case.
+    #
+    # Two tests, both on digits because the two values reach us formatted
+    # differently, and both decided here rather than asked of the prompt -- the
+    # prompt already says "only a number spoken aloud" and this came back anyway:
+    #
+    #   1. it is the line they rang on, in any format; or
+    #   2. its digits appear nowhere in the transcript.
+    #
+    # (2) is the decisive one, and it is deliberately strict: a number genuinely
+    # spoken is in the words. The cost is a caller who says it digit by digit in
+    # a transcript that spells them out ("oh seven seven double oh") -- that is
+    # dropped too. A false blank is recoverable, because the recording and the
+    # transcript are both still there for a coordinator to read.
+    stated = _digits(getattr(result, "contact_number_stated", ""))
+    if stated:
+        dialled = _digits((call or {}).get("phone", ""))
+        same_line = bool(dialled) and (
+            stated == dialled
+            # A UK number written "+447736566681" and "07736566681" differs in
+            # its prefix only; the last nine digits are the subscriber's line.
+            or (len(stated) >= 9 and len(dialled) >= 9 and stated[-9:] == dialled[-9:])
+        )
+        spoken = stated in _digits(call.get("transcript", "") if call else "")
+        if same_line or not spoken:
+            result.contact_number_stated = ""
+
+    for field in ("mentioned_names", "mentioned_references"):
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in getattr(result, field, None) or []:
+            text = str(item).strip()[:_IDENTITY_MAX_LEN]
+            key = text.casefold()
+            if not text or key in seen:
+                continue
+            seen.add(key)
+            out.append(text)
+            if len(out) >= _IDENTITY_MAX_ITEMS:
+                break
+        setattr(result, field, out)
 
 
 def _analyze_call_llm(call: dict) -> CallAnalysis:
@@ -373,7 +530,27 @@ def _analyze_call_llm(call: dict) -> CallAnalysis:
         "- CANCEL: asking to cancel a session/appointment.\n"
         "- NONE: none of the above.\n"
         "Never invent a case reference, meeting reference, or name that isn't literally "
-        "said — leave the field blank instead."
+        "said — leave the field blank instead.\n\n"
+        "Separately, and for EVERY call whatever its intent — including NONE — pull out "
+        "whatever identifies who is ringing, so an existing case can be found for them. "
+        "A family ringing about a case they already have rarely quotes its number, so "
+        "these are often the only way to recognise them:\n"
+        "- caller_name_stated: the caller's own name as they say it.\n"
+        "- date_of_birth: any date of birth given, for a child or an adult, as spoken.\n"
+        "- contact_number_stated: a number they SAY ALOUD to be called back on. "
+        "Only a number spoken in the transcript counts. The caller's line is "
+        "already known and is shown above for context only — never copy it into "
+        "this field. If no number is spoken, leave it blank.\n"
+        "- mentioned_names: every other person named — children, family, social "
+        "workers, solicitors.\n"
+        "- mentioned_references: any reference, code or number quoted that might "
+        "identify a case or family, copied exactly as said. Include court and local "
+        "authority references, not just Project West ones.\n"
+        "Copy these verbatim from the transcript. Do not guess, correct, reformat or "
+        "complete them, and never carry a name over from the caller-ID line above — "
+        "leave the field blank or the list empty if it was not said. A coordinator "
+        "checks these against the case record, so a blank is harmless and an invention "
+        "sends a call to the wrong family."
     )
     human = (
         f"Caller: {call.get('caller')} ({call.get('phone')})\n"

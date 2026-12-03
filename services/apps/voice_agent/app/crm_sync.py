@@ -21,7 +21,34 @@ from .config import settings
 
 log = logging.getLogger("voice_agent.crm_sync")
 
-_COMMUNICATION_INTENTS = {"CASE_COMMUNICATION", "RESCHEDULE", "CANCEL"}
+#: The only intents that must not be filed as a communication: the CRM refuses
+#: the category outright and has a dedicated endpoint for them. Everything else
+#: — CASE_COMMUNICATION, NONE, and anything unrecognised — goes to
+#: /intake/communication, so no call is left unsent.
+_CHANGE_REQUEST_INTENTS = {"RESCHEDULE", "CANCEL"}
+
+#: `CommunicationCreate.summary` is `min_length=1` on the CRM's strict schema,
+#: which is validated when a coordinator approves. A call whose analysis
+#: produced no summary would otherwise be unapprovable, and the reviewer would
+#: be the one to find out.
+_NO_SUMMARY = "(no summary)"
+
+#: What the Voice Agent heard about who was calling, forwarded so the CRM can
+#: match the contact to a case. Sent as TOP-LEVEL keys, never inside
+#: `source_payload`: the review screen hides `source_payload` from reviewers, so
+#: a date of birth buried in it would be stored and never seen.
+#:
+#: The CRM's intake schemas are `extra="allow"` ("lax in, strict out"), so these
+#: are kept on the proposal and shown to a coordinator without the CRM needing
+#: to know about them; its strict schemas ignore unknown keys at approval, so
+#: they cannot block one either.
+_IDENTITY_FIELDS = (
+    "caller_name_stated",
+    "date_of_birth",
+    "contact_number_stated",
+    "mentioned_names",
+    "mentioned_references",
+)
 
 # The CRM's actual enums (pw-crm-be app/core/enums.py: ReferralSource, ServiceType).
 # The LLM is prompted to only pick from these, but a bad/edited value would 422 the
@@ -89,6 +116,40 @@ def _children(value) -> list[dict]:
     return out
 
 
+def identity_of(analysis: dict) -> dict:
+    """The identifiers heard on the call, with the empty ones left out.
+
+    Public, and the single definition of "what the AI heard about who was
+    calling": `orchestration` stores this on the recording and every branch
+    below sends it to the CRM. One function, so what a coordinator reviews and
+    what the Voice Agent's own screen shows can never drift apart.
+
+    Empty fields are omitted rather than sent as "" or []: a reviewer should see
+    the two or three fields that have something in them, not five rows of blanks
+    among which the one real value is lost. An absent key and an empty one mean
+    the same thing to the CRM, which stores the payload as JSON.
+
+    Lists are copied and coerced to strings so a stray non-string from an
+    upstream change cannot make the whole submission unserialisable — this
+    builds an HTTP body, and the submission is worth more than the field.
+    """
+    out: dict = {}
+    for field in _IDENTITY_FIELDS:
+        value = analysis.get(field)
+        if isinstance(value, (list, tuple)):
+            # `v is not None` before str(): str(None) is "None", which is
+            # truthy, and would put the word None in front of a coordinator as
+            # though a caller had said it.
+            items = [
+                str(v).strip() for v in value if v is not None and str(v).strip()
+            ]
+            if items:
+                out[field] = items
+        elif isinstance(value, str) and value.strip():
+            out[field] = value.strip()
+    return out
+
+
 def _enum_or_none(value: str, allowed: set[str]) -> str | None:
     v = (value or "").strip().upper()
     return v if v in allowed else None
@@ -138,9 +199,16 @@ async def _log_activity(*, occurred_at: str, summary: str, outcome: str,
 
 async def after_call_analysis(recording_payload: dict, analysis: dict) -> tuple[str, str | None, str | None]:
     """Returns (crm_status, crm_reference, activity_ref). crm_status is
-    "none" | "sent" | "skipped" | "failed" — the referral/communication outcome.
+    "none" | "pending_approval" | "sent" | "failed" — the submission outcome.
     activity_ref is the separate POST /intake/activity reference, set whenever
     CRM sync is enabled at all (independent of crm_status).
+
+    "skipped" is no longer produced. Every analysed call is now submitted: a
+    referral, a change request, or a communication. It remains in `CrmStatus`
+    on both sides because rows written before this change still carry it.
+
+    "none" survives for one case only — CRM sync switched off — which is the
+    one circumstance in which nothing is sent on purpose.
 
     Takes a plain dict (the same one pipeline.py already carries around for the
     LLM call, plus ext_id/call_date) rather than the live `Recording` ORM row —
@@ -193,6 +261,7 @@ async def after_call_analysis(recording_payload: dict, analysis: dict) -> tuple[
                 "requesting_adult_name": analysis.get("requesting_adult_name") or None,
                 "relationship_to_child": analysis.get("relationship_to_child") or None,
                 "source_payload": {"call_ext_id": ext_id, "handled_by": agent},
+                **identity_of(analysis),
             }
             res = await crm_client.submit_referral(payload)
             # Normally the CRM is holding this for a coordinator and has
@@ -203,70 +272,85 @@ async def after_call_analysis(recording_payload: dict, analysis: dict) -> tuple[
             )
             outcome, outcome_reference = "REFERRAL_CREATED", crm_reference
 
-        elif intent in _COMMUNICATION_INTENTS:
+        elif intent in _CHANGE_REQUEST_INTENTS:
+            # A session/booking change goes through /intake/change-request and only
+            # that endpoint — /intake/communication 422s on request_type/
+            # meeting_reference/etc., and refuses category CHANGE_OR_CANCEL_SESSION/
+            # CANCELLATION outright (CRM Integration Guide v2 §4/§5, rule 2).
+            #
+            # It used to be sent only when BOTH a case and a session reference had
+            # been heard, and dropped otherwise. Both are optional on the CRM's
+            # intake schema, and a change request with neither still reaches a
+            # coordinator who can supply them — whereas a dropped one reaches
+            # nobody. A family asking to move a session is the last contact that
+            # should go unanswered because they did not quote a reference.
             case_ref = analysis.get("case_ref") or None
+            payload = {
+                "case_ref": case_ref,
+                "meeting_reference": analysis.get("meeting_reference") or None,
+                "request_type": intent,
+                "channel": "CALL",
+                "occurred_at": occurred_at,
+                "summary": summary or _NO_SUMMARY,
+                "participant_name": caller,
+                "participant_address": phone,
+                "duration_seconds": _duration_seconds(duration),
+                "external_ref": ext_id,
+                "source_payload": {"handled_by": agent},
+                **identity_of(analysis),
+            }
+            if analysis.get("preferred_start_at"):
+                payload["preferred_start_at"] = analysis["preferred_start_at"]
+            res = await crm_client.submit_change_request(payload)
+            crm_status, crm_reference = _submission_outcome(
+                res, created_reference=case_ref
+            )
+            outcome = "CHANGE_REQUEST_RAISED"
+            outcome_reference = crm_reference
 
-            if intent in ("RESCHEDULE", "CANCEL"):
-                # A session/booking change goes through /intake/change-request and only
-                # that endpoint — /intake/communication now 422s on request_type/
-                # meeting_reference/etc., and refuses category CHANGE_OR_CANCEL_SESSION/
-                # CANCELLATION outright (CRM Integration Guide v2 §4/§5, rule 2).
-                meeting_reference = analysis.get("meeting_reference") or None
-                if case_ref and meeting_reference:
-                    payload = {
-                        "case_ref": case_ref,
-                        "meeting_reference": meeting_reference,
-                        "request_type": intent,
-                        "channel": "CALL",
-                        "occurred_at": occurred_at,
-                        "summary": summary,
-                        "participant_name": caller,
-                        "participant_address": phone,
-                        "duration_seconds": _duration_seconds(duration),
-                        "external_ref": ext_id,
-                        "source_payload": {"handled_by": agent},
-                    }
-                    if analysis.get("preferred_start_at"):
-                        payload["preferred_start_at"] = analysis["preferred_start_at"]
-                    res = await crm_client.submit_change_request(payload)
-                    crm_status, crm_reference = _submission_outcome(
-                        res, created_reference=case_ref
-                    )
-                    outcome = "CHANGE_REQUEST_RAISED"
-                    outcome_reference = crm_reference
-                else:
-                    # Can't identify the session (or even the case) to raise a change
-                    # against — rule 3: don't force it through §4, log the contact and
-                    # let a coordinator resolve it instead of guessing.
-                    log.info(
-                        "%s downgraded to activity-only, missing %s: recording ext_id=%s",
-                        intent, "case_ref" if not case_ref else "meeting_reference", ext_id,
-                    )
-                    crm_status = "skipped"
-                    outcome = "SKIPPED_NO_CASE"
-            elif not case_ref:
-                log.info("communication skipped, no case_ref found: recording ext_id=%s", ext_id)
-                crm_status = "skipped"
-                outcome = "SKIPPED_NO_CASE"
-            else:
-                payload = {
-                    "case_ref": case_ref,
-                    "channel": "CALL",
-                    "direction": "INBOUND",
-                    "category": "EXISTING_CASE",
-                    "occurred_at": occurred_at,
-                    "summary": summary,
-                    "duration_seconds": _duration_seconds(duration),
-                    "participant_name": caller,
-                    "participant_address": phone,
-                    "external_ref": ext_id,
-                    "source_payload": {"handled_by": agent},
-                }
-                res = await crm_client.submit_communication(payload)
-                crm_status, crm_reference = _submission_outcome(
-                    res, created_reference=case_ref
-                )
-                outcome, outcome_reference = "COMMUNICATION_LOGGED", crm_reference
+        else:
+            # Everything else — CASE_COMMUNICATION, NONE, and any intent this
+            # agent does not recognise — is filed as a communication for review.
+            #
+            # Two rules used to drop calls here: no case reference meant nothing
+            # was sent, and intent NONE never reached the CRM at all. Together
+            # they accounted for most of the calls that vanished. Neither was a
+            # CRM requirement: `case_ref` is optional on its intake schema, and
+            # /intake/communication deliberately does not resolve it, because "a
+            # wrong reference should be something the reviewer sees and corrects,
+            # not a 404 at three in the morning that loses the contact".
+            #
+            # So the judgement about whether a call belongs to a case now belongs
+            # to a coordinator, which is the only place it can be made: the agent
+            # cannot search the CRM, and a call it could not match is exactly the
+            # one a person needs to see.
+            case_ref = analysis.get("case_ref") or None
+            payload = {
+                "case_ref": case_ref,
+                "channel": "CALL",
+                "direction": "INBOUND",
+                # EXISTING_CASE is a claim about the call, so it is only made for
+                # a call that was read as being about a case. Anything else is
+                # GENERAL — honestly unclassified, rather than asserted to belong
+                # to a case nobody has identified.
+                "category": "EXISTING_CASE" if intent == "CASE_COMMUNICATION" else "GENERAL",
+                "occurred_at": occurred_at,
+                # The CRM's strict schema requires a non-empty summary at
+                # approval. An analysis that produced none would otherwise fail
+                # in front of the reviewer rather than here.
+                "summary": summary or _NO_SUMMARY,
+                "duration_seconds": _duration_seconds(duration),
+                "participant_name": caller,
+                "participant_address": phone,
+                "external_ref": ext_id,
+                "source_payload": {"handled_by": agent},
+                **identity_of(analysis),
+            }
+            res = await crm_client.submit_communication(payload)
+            crm_status, crm_reference = _submission_outcome(
+                res, created_reference=case_ref
+            )
+            outcome, outcome_reference = "COMMUNICATION_LOGGED", crm_reference
     except Exception as exc:
         log.warning("CRM submission failed: recording ext_id=%s intent=%s: %s", ext_id, intent, exc)
         crm_status = "failed"

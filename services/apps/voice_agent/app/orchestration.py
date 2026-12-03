@@ -502,6 +502,11 @@ def build_handlers(*, session_factory=None):
             recording.reply_status = "pending" if recording.needs_reply else "none"
             recording.analysis_status = "done"
             recording.intent = analysis.get("intent") or "NONE"
+            # What the caller said about who they were. Written to the row and
+            # nowhere else: deliberately absent from the StepResult below,
+            # because `safe_output` is a whitelist and a child's name has no
+            # business in the run audit trail. See `extracted` on models.py.
+            recording.extracted = crm_sync.identity_of(analysis)
             if submit:
                 recording.crm_status = crm_status
                 recording.crm_reference = crm_reference

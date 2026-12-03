@@ -166,6 +166,125 @@ async def backfill_audio(limit: int = 50) -> dict[str, int]:
     return {"stored": stored, "failed": failed, "examined": len(rows)}
 
 
+#: Separate flag again, for the same reason as `_backfilling`: a reprocess reads
+#: old rows while a sync writes new ones, but two reprocesses at once would send
+#: the same call to the CRM twice in the same breath.
+_reprocessing = False
+
+
+def is_reprocessing() -> bool:
+    return _reprocessing
+
+
+#: What `transcribe` writes when a recording produced no words. Analysing it
+#: would spend a model call to learn nothing.
+NO_TRANSCRIPT = "(no transcript available)"
+
+
+async def reprocess_analysis(limit: int = 25) -> dict[str, int]:
+    """Re-read calls analysed before the Voice Agent extracted who was calling.
+
+    Only rows whose `extracted` is still NULL, which makes this re-runnable in
+    the same way the audio backfill is: a recording drops out of the query once
+    it has been reprocessed, so successive batches work through the backlog
+    rather than repeating it. A call where nothing was identified stores `{}`,
+    which is not NULL, so it is not retried forever either.
+
+    Nothing is re-transcribed and no audio is fetched: the transcript already on
+    the row is what the analysis reads, so this costs one model call per call and
+    no network trip to RingCentral. Rows with no usable transcript are left
+    alone -- `POST /recordings/{id}/retry-analysis` is the per-recording tool
+    that will go and re-fetch the audio.
+
+    It goes through `start_retry`, the same path as the per-recording "Generate
+    summary" button, for two reasons: it is a deliberate re-run rather than an
+    automatic one, so it must allocate a fresh run instead of returning the
+    completed one; and it keeps `voice.intake` the only route from a recording
+    to the CRM.
+
+    Re-sending is safe. The CRM collapses submissions on (source_system,
+    external_ref), and `external_ref` is the recording's permanent id: a contact
+    already waiting for review is updated in place, one a coordinator has
+    already decided is left untouched, and a call that was previously dropped
+    becomes a review item for the first time.
+
+    Batches are small by default because each one is a model call plus a CRM
+    submission, and because the review queue these land in is worked by people.
+    """
+    global _reprocessing
+    if _reprocessing:
+        raise RuntimeError("a reprocess is already in progress")
+
+    from platform_orchestration import SYSTEM_PRINCIPAL, WorkflowState
+    from .orchestration import ALREADY_RUNNING, start_retry
+
+    _reprocessing = True
+    done = failed = busy = 0
+    rows: list = []
+    try:
+        # Ids only, in a short read-only txn: what follows is a model call and
+        # an HTTP round trip per recording, and no pooled connection should be
+        # held open across them.
+        async with SessionLocal() as s:
+            rows = (
+                await s.execute(
+                    select(Recording.id)
+                    .where(
+                        Recording.extracted.is_(None),
+                        Recording.transcript.is_not(None),
+                        Recording.transcript != "",
+                        Recording.transcript != NO_TRANSCRIPT,
+                    )
+                    .order_by(Recording.created_at.desc())
+                    .limit(limit)
+                )
+            ).scalars().all()
+
+        log.info("reprocess: %d recording(s) without extracted details", len(rows))
+
+        orchestrator = _orchestrator()
+        for rec_id in rows:
+            # The same claim the sync and the retry button take, so a reprocess
+            # cannot race a recording somebody is already re-analysing.
+            if not try_claim_analyzing(rec_id):
+                busy += 1
+                continue
+            try:
+                outcome = await start_retry(
+                    orchestrator, rec_id, principal=SYSTEM_PRINCIPAL
+                )
+                if outcome is ALREADY_RUNNING:
+                    busy += 1
+                    continue
+                run = await orchestrator.run_to_completion(
+                    outcome.id, principal=SYSTEM_PRINCIPAL
+                )
+                if run.state is WorkflowState.SUCCEEDED:
+                    done += 1
+                else:
+                    log.warning(
+                        "reprocess: workflow %s for %s ended %s: %s",
+                        run.id, rec_id, run.state.value, run.last_error,
+                    )
+                    failed += 1
+            except Exception as exc:  # noqa: BLE001
+                # One recording's problem costs that recording. The type only:
+                # an upstream error body can quote the transcript back at us.
+                log.warning(
+                    "reprocess: could not process %s: %s", rec_id, type(exc).__name__
+                )
+                failed += 1
+            finally:
+                release_analyzing(rec_id)
+    finally:
+        _reprocessing = False
+
+    log.info(
+        "reprocess complete — %d done, %d failed, %d busy", done, failed, busy
+    )
+    return {"done": done, "failed": failed, "busy": busy, "examined": len(rows)}
+
+
 async def fetch_and_process(count: int, *, sweep: bool = False) -> list[str]:
     """Returns the ids of newly-fetched recordings. Raises RuntimeError if a run
     for this org is already in progress.
