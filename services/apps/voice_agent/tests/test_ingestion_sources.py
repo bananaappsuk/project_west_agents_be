@@ -125,7 +125,7 @@ def test_a_missing_prefix_becomes_an_empty_one():
 
 
 # ── S3: metadata ────────────────────────────────────────────────────────────
-def test_s3_metadata_has_the_six_keys_the_pipeline_reads():
+def test_s3_metadata_has_the_seven_keys_the_pipeline_reads():
     client = _S3([], metadata={"calls/a.mp3": {
         "caller": "Fictional Caller", "phone": "01000 000000",
         "agent": "Reception", "duration": "3:21",
@@ -137,8 +137,31 @@ def test_s3_metadata_has_the_six_keys_the_pipeline_reads():
         "phone": "01000 000000",
         "agent": "Reception",
         "date": "2026-11-20",
+        # The whole instant, added beside `date` rather than replacing it:
+        # `Recording.call_date` holds a date and the voice UI renders it
+        # verbatim, while `started_at` is what reaches the CRM as
+        # `occurred_at` -- which used to be forced to midnight precisely
+        # because the time of day was discarded here.
+        "started_at": "2026-11-20T09:00:00+00:00",
         "duration": "3:21",
     }
+
+
+def test_s3_metadata_keeps_the_time_of_day_not_just_the_date():
+    """Two calls on one day stay distinguishable, where `date` alone collapses
+    both onto the same midnight."""
+    client = _S3([], metadata={})
+    morning = s3_client._to_meta(
+        client, "bucket",
+        _obj("a.mp3", when=datetime(2026, 11, 20, 9, 15, 30, tzinfo=timezone.utc)),
+    )
+    evening = s3_client._to_meta(
+        client, "bucket",
+        _obj("b.mp3", when=datetime(2026, 11, 20, 17, 45, 5, tzinfo=timezone.utc)),
+    )
+    assert morning["date"] == evening["date"] == "2026-11-20"
+    assert morning["started_at"] == "2026-11-20T09:15:30+00:00"
+    assert evening["started_at"] == "2026-11-20T17:45:05+00:00"
 
 
 def test_s3_metadata_falls_back_when_the_object_carries_none():
@@ -182,7 +205,8 @@ def test_s3_list_latest_maps_every_object(monkeypatch):
         access_key_id="k", secret_access_key="s",
     )
     assert [m["ext_id"] for m in out] == ["b.mp3", "a.mp3"]
-    assert all(set(m) == {"ext_id", "caller", "phone", "agent", "date", "duration"}
+    assert all(set(m) == {"ext_id", "caller", "phone", "agent", "date",
+                          "started_at", "duration"}
                for m in out)
 
 
