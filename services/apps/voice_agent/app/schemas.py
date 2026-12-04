@@ -40,6 +40,44 @@ class SettingsIn(BaseModel):
 
 
 # ---- serializers (ORM -> frontend JSON) ----
+#: The identifiers the Voice Agent's own UI may show, and the order it shows
+#: them in. A whitelist rather than "whatever is on the row": `extracted` is
+#: JSON written from a prompt that will change, and a field added upstream
+#: should not appear on a screen nobody designed it for.
+_EXTRACTED_KEYS = (
+    "caller_name_stated",
+    "date_of_birth",
+    "contact_number_stated",
+    "mentioned_names",
+    "mentioned_references",
+)
+
+
+def _extracted(r: Recording) -> dict:
+    """The non-empty identifiers from `Recording.extracted`, in a fixed order.
+
+    `{}` for a recording analysed before extraction existed, for one where the
+    caller identified nothing, and for a row whose column holds something
+    unexpected — all three mean the same thing to a reader: there is nothing
+    to show. Never raises; a malformed value costs the panel, not the page.
+    """
+    raw = getattr(r, "extracted", None)
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for key in _EXTRACTED_KEYS:
+        value = raw.get(key)
+        if isinstance(value, list):
+            items = [
+                str(v).strip() for v in value if v is not None and str(v).strip()
+            ]
+            if items:
+                out[key] = items
+        elif isinstance(value, str) and value.strip():
+            out[key] = value.strip()
+    return out
+
+
 def serialize_recording(r: Recording) -> dict:
     return {
         "id": r.id,
@@ -68,6 +106,10 @@ def serialize_recording(r: Recording) -> dict:
         "intent": r.intent,
         "crmStatus": r.crm_status,
         "crmReference": r.crm_reference,
+        # What the caller said about who they were, as the AI heard it. Absent
+        # (not {}) when nothing was identified or the call predates extraction,
+        # so the UI can show the panel only when there is something in it.
+        **({"extracted": extracted} if (extracted := _extracted(r)) else {}),
         # An archived copy makes a recording playable whatever its source was,
         # so it is checked first; the rest is the pre-archive rule, which still
         # governs every row with no stored copy.

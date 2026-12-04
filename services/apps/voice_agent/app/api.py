@@ -226,6 +226,41 @@ async def backfill_recording_audio(
     return {"status": "started", "limit": limit}
 
 
+@router.post("/recordings/reprocess-analysis", status_code=status.HTTP_202_ACCEPTED)
+async def reprocess_recording_analysis(
+    background_tasks: BackgroundTasks,
+    limit: int = 25,
+    claims: dict = Depends(require(WRITE)),
+):
+    """Re-read calls analysed before the agent extracted who was calling.
+
+    For the backlog: calls synced while identifying details were only pulled out
+    of referrals, and while a call with no spoken case number was never sent to
+    the CRM at all. This re-runs the analysis over the transcript already on the
+    row -- no re-transcribing, no audio fetch -- which fills in `extracted` and
+    submits the contact for review.
+
+    Runs in the background like a sync, because each recording is a model call
+    plus a CRM submission. Re-run it until `done` stops rising: a recording
+    drops out once it has been reprocessed, so batches work through the backlog
+    instead of repeating it.
+
+    The default batch is small on purpose. These land in a coordinator's review
+    queue, and a backlog arriving all at once is a queue nobody works through.
+    """
+    if limit < 1 or limit > 500:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "limit must be between 1 and 500"
+        )
+    if pipeline.is_reprocessing():
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "a reprocess is already in progress"
+        )
+
+    background_tasks.add_task(pipeline.reprocess_analysis, limit)
+    return {"status": "started", "limit": limit}
+
+
 @router.post("/recordings/upload")
 async def upload_recording(
     file: UploadFile = File(...),
@@ -340,6 +375,9 @@ CRM_STATUS_MAP: dict[str, str | None] = {
 #: by a later "still waiting" callback. The vocabulary is `Recording.crm_status`
 #: in models.py; "none" and "skipped" are absent because nothing was submitted
 #: for them, so a decision arriving later is news rather than a regression.
+#: ("skipped" is no longer produced -- every analysed call is submitted now --
+#: but rows written before that change still carry it, and a callback about one
+#: of them is still news.)
 #:
 #: `crm_sync._submission_outcome` already warns about the same failure in the
 #: other direction: treating an old acknowledgement as "pending_approval"

@@ -91,6 +91,24 @@ class Recording(Base):
     # (mirroring mail_agent's Email.intent) so the UI can show *why* crm_status
     # is what it is, not just the bare outcome.
     intent: Mapped[str] = mapped_column(String, default="NONE")  # NONE|REFERRAL|CASE_COMMUNICATION|RESCHEDULE|CANCEL
+    # Who the caller said they were: the identifiers the AI heard in the words,
+    # as `{caller_name_stated, date_of_birth, contact_number_stated,
+    # mentioned_names, mentioned_references}`. Empty fields are omitted, so an
+    # unidentified call stores `{}` rather than a row of blanks, and a call
+    # analysed before this existed stays NULL.
+    #
+    # These are extracted for every call and sent to the CRM, which is what
+    # lets a coordinator recognise a family who never quoted a case number.
+    # Kept here as well so the Voice Agent can show what it heard without
+    # asking the CRM, and so re-reading a call does not mean re-running the AI.
+    #
+    # Held as JSON rather than columns because it is evidence, not record: this
+    # is what a transcript suggested, for a person to confirm. Nothing queries
+    # or joins on it, and the shape follows the prompt, which will change.
+    #
+    # NOT serialised into workflow output -- `orchestration.safe_output` is a
+    # whitelist, and a child's name must not reach the run audit trail.
+    extracted: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # CRM intake (pw-crm-be) outcome for this call's detected intent, if any.
     # none|pending_approval|sent|rejected|skipped|failed
     #   pending_approval -- the CRM is holding it for a coordinator

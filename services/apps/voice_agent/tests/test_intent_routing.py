@@ -100,11 +100,29 @@ async def test_crm_sync_switched_off_submits_nothing(monkeypatch):
 
 
 @pytest.mark.parametrize("intent", ["NONE", "", "SOMETHING_ELSE", None])
-async def test_an_intent_with_nowhere_to_go_submits_nothing_but_still_logs(crm, intent):
+async def test_an_intent_with_nowhere_obvious_to_go_is_still_sent_for_review(crm, intent):
+    """No call is dropped for being hard to classify.
+
+    These used to reach the activity log only, which the CRM files at
+    NOT_REQUIRED -- a row that by its own documentation "never enters the review
+    queue". A call the agent could not read is precisely the one a coordinator
+    should see, so it is filed as a communication for review instead.
+    """
     status, ref, _ = await crm_sync.after_call_analysis(CALL, analysis(intent=intent))
-    assert status == "none"
-    assert ref is None
-    assert crm.kinds() == ["activity"], "only the activity record"
+    assert status == "pending_approval"
+    assert ref == "PW-A-REVIEW-1"
+    assert "communication" in crm.kinds()
+
+
+@pytest.mark.parametrize("intent", ["NONE", "", "SOMETHING_ELSE", None])
+async def test_an_unreadable_call_is_not_claimed_to_belong_to_a_case(crm, intent):
+    """GENERAL, not EXISTING_CASE: the category is a claim about the call, and
+    asserting a case nobody has identified would be the agent deciding the very
+    thing the review exists to decide."""
+    await crm_sync.after_call_analysis(CALL, analysis(intent=intent))
+    body = crm.body("communication")
+    assert body["category"] == "GENERAL"
+    assert body["case_ref"] is None
 
 
 # ── REFERRAL ────────────────────────────────────────────────────────────────
@@ -188,15 +206,32 @@ async def test_a_case_communication_with_a_case_reaches_the_communication_endpoi
     assert body["participant_name"] == CALL["caller"]
 
 
-async def test_a_case_communication_without_a_case_is_skipped(crm):
-    """Nothing to attach it to, so nothing is sent -- but it is still logged."""
+async def test_a_case_communication_without_a_case_is_still_sent(crm):
+    """The call that this whole change exists for.
+
+    A family rings about a case they already have and never quotes its number.
+    This used to be dropped -- and 39 of 92 real calls were. It is now sent with
+    `case_ref: null`, which the CRM's intake schema explicitly allows and
+    deliberately does not resolve, so a coordinator sees the contact and links
+    it. A contact filed against no case is recoverable; one nobody ever saw is
+    not.
+    """
     status, ref, activity = await crm_sync.after_call_analysis(
         CALL, analysis(intent="CASE_COMMUNICATION")
     )
-    assert status == "skipped"
-    assert ref is None
-    assert crm.kinds() == ["activity"]
+    assert status == "pending_approval"
+    assert ref == "PW-A-REVIEW-1"
     assert activity == "PW-A-0001"
+    body = crm.body("communication")
+    assert body["case_ref"] is None
+    assert body["category"] == "EXISTING_CASE", "it is still a call about a case"
+
+
+async def test_a_call_with_no_summary_is_still_approvable(crm):
+    """`CommunicationCreate.summary` is min_length=1 on the CRM's strict schema,
+    which runs at approval. An empty one would fail in front of the reviewer."""
+    await crm_sync.after_call_analysis(CALL, {"intent": "CASE_COMMUNICATION"})
+    assert crm.body("communication")["summary"] == "(no summary)"
 
 
 # ── RESCHEDULE / CANCEL ─────────────────────────────────────────────────────
@@ -218,20 +253,29 @@ async def test_a_change_request_needs_both_a_case_and_a_session(crm, intent):
 @pytest.mark.parametrize(
     "missing", [{"case_ref": "PW-C-1"}, {"meeting_reference": "PW-S-1"}, {}]
 )
-async def test_a_change_request_missing_either_reference_is_skipped(crm, intent, missing):
-    """No fallback: the CRM cannot act on a reschedule it cannot locate.
+async def test_a_change_request_is_raised_even_without_the_references(crm, intent, missing):
+    """A family asking to move a session is the last contact that should go
+    unanswered for want of a reference.
 
-    Deliberately not downgraded to a plain communication -- `submit_communication`
-    now 422s a CHANGE_OR_CANCEL category, so a silent downgrade would fail at
-    the CRM's door instead of being visible here.
+    Both references are optional on the CRM's change-request schema, and
+    approving one is a coordinator's act -- so an incomplete request reaches
+    somebody who can complete it. It used to be dropped.
+
+    Still never downgraded to a plain communication: `submit_communication`
+    422s a CHANGE_OR_CANCEL category, so a downgrade would fail at the CRM's
+    door rather than being visible here.
     """
     status, ref, _ = await crm_sync.after_call_analysis(
         CALL, analysis(intent=intent, **missing)
     )
-    assert status == "skipped"
-    assert ref is None
-    assert "change_request" not in crm.kinds()
+    assert status == "pending_approval"
+    assert ref == "PW-A-REVIEW-1"
+    assert "change_request" in crm.kinds()
     assert "communication" not in crm.kinds()
+    body = crm.body("change_request")
+    assert body["request_type"] == intent
+    assert body["case_ref"] == missing.get("case_ref")
+    assert body["meeting_reference"] == missing.get("meeting_reference")
 
 
 async def test_a_preferred_time_is_forwarded_when_given(crm):
