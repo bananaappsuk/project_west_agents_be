@@ -94,7 +94,7 @@ async def test_crm_sync_switched_off_submits_nothing(monkeypatch):
     monkeypatch.setattr(crm_sync, "crm_client", double)
     monkeypatch.setattr(crm_sync.settings, "crm_enabled", False, raising=False)
 
-    status, ref, activity = await crm_sync.after_call_analysis(CALL, analysis(intent="REFERRAL"))
+    status, ref, activity, _ = await crm_sync.after_call_analysis(CALL, analysis(intent="REFERRAL"))
     assert (status, ref, activity) == ("none", None, None)
     assert double.calls == [], "nothing may be sent while CRM sync is off"
 
@@ -108,7 +108,7 @@ async def test_an_intent_with_nowhere_obvious_to_go_is_still_sent_for_review(crm
     queue". A call the agent could not read is precisely the one a coordinator
     should see, so it is filed as a communication for review instead.
     """
-    status, ref, _ = await crm_sync.after_call_analysis(CALL, analysis(intent=intent))
+    status, ref, _, _ = await crm_sync.after_call_analysis(CALL, analysis(intent=intent))
     assert status == "pending_approval"
     assert ref == "PW-A-REVIEW-1"
     assert "communication" in crm.kinds()
@@ -127,7 +127,7 @@ async def test_an_unreadable_call_is_not_claimed_to_belong_to_a_case(crm, intent
 
 # ── REFERRAL ────────────────────────────────────────────────────────────────
 async def test_a_referral_reaches_the_referral_endpoint(crm):
-    status, ref, activity = await crm_sync.after_call_analysis(
+    status, ref, activity, _ = await crm_sync.after_call_analysis(
         CALL, analysis(intent="REFERRAL", referrer_name="Invented Referrer")
     )
     assert "referral" in crm.kinds()
@@ -191,7 +191,7 @@ async def test_help_needed_falls_back_through_summary_to_a_default(crm):
 
 # ── CASE_COMMUNICATION ──────────────────────────────────────────────────────
 async def test_a_case_communication_with_a_case_reaches_the_communication_endpoint(crm):
-    status, _, _ = await crm_sync.after_call_analysis(
+    status, _, _, _ = await crm_sync.after_call_analysis(
         CALL, analysis(intent="CASE_COMMUNICATION", case_ref="PW-C-0001")
     )
     assert "communication" in crm.kinds()
@@ -216,7 +216,7 @@ async def test_a_case_communication_without_a_case_is_still_sent(crm):
     it. A contact filed against no case is recoverable; one nobody ever saw is
     not.
     """
-    status, ref, activity = await crm_sync.after_call_analysis(
+    status, ref, activity, _ = await crm_sync.after_call_analysis(
         CALL, analysis(intent="CASE_COMMUNICATION")
     )
     assert status == "pending_approval"
@@ -237,7 +237,7 @@ async def test_a_call_with_no_summary_is_still_approvable(crm):
 # ── RESCHEDULE / CANCEL ─────────────────────────────────────────────────────
 @pytest.mark.parametrize("intent", ["RESCHEDULE", "CANCEL"])
 async def test_a_change_request_needs_both_a_case_and_a_session(crm, intent):
-    status, _, _ = await crm_sync.after_call_analysis(
+    status, _, _, _ = await crm_sync.after_call_analysis(
         CALL,
         analysis(intent=intent, case_ref="PW-C-0001", meeting_reference="PW-S-0001"),
     )
@@ -265,7 +265,7 @@ async def test_a_change_request_is_raised_even_without_the_references(crm, inten
     422s a CHANGE_OR_CANCEL category, so a downgrade would fail at the CRM's
     door rather than being visible here.
     """
-    status, ref, _ = await crm_sync.after_call_analysis(
+    status, ref, _, _ = await crm_sync.after_call_analysis(
         CALL, analysis(intent=intent, **missing)
     )
     assert status == "pending_approval"
@@ -301,7 +301,7 @@ async def test_a_crm_failure_is_recorded_and_never_raised(crm, monkeypatch):
     broken = _Crm(fail=True)
     monkeypatch.setattr(crm_sync, "crm_client", broken)
 
-    status, ref, activity = await crm_sync.after_call_analysis(
+    status, ref, activity, _ = await crm_sync.after_call_analysis(
         CALL, analysis(intent="REFERRAL")
     )
     assert status == "failed"
@@ -319,7 +319,7 @@ async def test_the_activity_record_is_written_in_every_branch(crm):
         analysis(intent="NONE"),
     ):
         crm.calls.clear()
-        _, _, activity = await crm_sync.after_call_analysis(CALL, a)
+        _, _, activity, _ = await crm_sync.after_call_analysis(CALL, a)
         assert activity == "PW-A-0001", a["intent"]
         assert "activity" in crm.kinds()
 

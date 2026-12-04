@@ -85,12 +85,18 @@ def _to_meta(client, bucket: str, obj: dict) -> dict:
     except Exception as exc:
         log.warning("head_object failed for %s: %s", key, exc)
 
+    # `LastModified` is a full instant and was being narrowed to a date. It is
+    # when the object landed rather than when the call began -- for this source
+    # those are the same event -- so it is the best start time available, and a
+    # far better one than the midnight that used to be assumed downstream.
+    last_modified = obj["LastModified"]
     return {
         "ext_id": key,
         "caller": meta.get("caller") or "Unknown Caller",
         "phone": meta.get("phone") or "",
         "agent": meta.get("agent") or "Agent",
-        "date": obj["LastModified"].date().isoformat(),
+        "date": last_modified.date().isoformat(),
+        "started_at": last_modified.isoformat(),
         "duration": meta.get("duration") or "",
     }
 

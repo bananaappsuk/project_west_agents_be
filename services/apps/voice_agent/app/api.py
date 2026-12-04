@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import hmac
 
@@ -467,6 +467,30 @@ async def crm_callback(
     r.crm_status = target
     if target == "sent":
         r.crm_reference = body.get("applied_reference") or r.crm_reference
+        # A person has decided. `case_ref` on the callback is the case they
+        # filed it against, if it became a case record at all -- a referral
+        # becomes a referral submission and carries none, which is why this is
+        # conditional rather than assumed.
+        #
+        # This replaces any suggestion that was there. That is the whole point:
+        # from here the screen says a coordinator confirmed this case, not that
+        # the CRM guessed it.
+        confirmed = (body.get("case_ref") or "").strip()
+        if confirmed:
+            case: dict[str, str] = {
+                "status": "confirmed",
+                "case_ref": confirmed,
+                "at": datetime.now(timezone.utc).isoformat(),
+            }
+            # The CRM's own id for that case, which is what its case page
+            # resolves -- the reference above is for a person to read, not for
+            # a URL. Stored only when the CRM sent one, so the key is absent
+            # rather than null on a callback from a CRM that predates it, and
+            # the screen offers a link only when it has somewhere to point.
+            case_id = str(body.get("case_id") or "").strip()
+            if case_id:
+                case["case_id"] = case_id
+            r.crm_case = case
 
     await session.commit()
     log.info("crm callback ext_id=%s -> %s", ext_id, r.crm_status)

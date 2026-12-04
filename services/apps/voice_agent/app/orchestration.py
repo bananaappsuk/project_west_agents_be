@@ -434,6 +434,15 @@ def build_handlers(*, session_factory=None):
             if recording is None:
                 return StepResult.fail("no recording %s" % ctx.subject_ref)
             payload = {f: getattr(recording, f, "") or "" for f in CALL_PAYLOAD_FIELDS}
+            # Read here but kept out of `payload`, which is what goes to the
+            # model: a storage key has no business in a prompt, and
+            # CALL_PAYLOAD_FIELDS is asserted against the pipeline's own
+            # payload by test_voice_intake_parity.py.
+            recording_key = getattr(recording, "audio_key", "") or ""
+            # Likewise read separately: when the call began is a fact about the
+            # call, not something to reason about from the transcript, and the
+            # CRM wants it as `occurred_at`.
+            call_started_at = getattr(recording, "call_started_at", None)
             persisted = _persisted_analysis(recording) if reuse else None
 
         if reuse:
@@ -481,9 +490,18 @@ def build_handlers(*, session_factory=None):
         # defaults. The CRM outcome is written in the same transaction, which is
         # what the pipeline does today.
         crm_status, crm_reference, activity_ref = "none", None, None
+        suggestions: list[dict] = []
         if submit:
-            crm_status, crm_reference, activity_ref = await crm_sync.after_call_analysis(
-                payload, analysis
+            (
+                crm_status,
+                crm_reference,
+                activity_ref,
+                suggestions,
+            ) = await crm_sync.after_call_analysis(
+                payload,
+                analysis,
+                recording_key=recording_key,
+                call_started_at=call_started_at,
             )
 
         async with sessions() as session:
@@ -511,6 +529,17 @@ def build_handlers(*, session_factory=None):
                 recording.crm_status = crm_status
                 recording.crm_reference = crm_reference
                 recording.activity_ref = activity_ref
+                # A suggestion, and only ever written over another suggestion.
+                # A coordinator's decision outranks the CRM's arithmetic, and a
+                # re-analysis of an old call must not demote a confirmed case
+                # back to a guess -- which is exactly what re-running the
+                # backlog would otherwise do.
+                existing = recording.crm_case or {}
+                if existing.get("status") != "confirmed":
+                    recording.crm_case = crm_sync.suggested_case(suggestions)
+                # Deliberately absent from the StepResult below: `safe_output`
+                # is a whitelist and a family name has no business in the run
+                # audit trail, exactly as for `extracted`.
             await session.commit()
 
         return StepResult.ok(**safe_output(

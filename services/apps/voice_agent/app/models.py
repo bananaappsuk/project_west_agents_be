@@ -44,6 +44,22 @@ class Recording(Base):
     phone: Mapped[str] = mapped_column(String, default="")
     agent: Mapped[str] = mapped_column(String, default="")
     call_date: Mapped[str] = mapped_column(String, default="")   # YYYY-MM-DD (frontend renders as-is)
+    #: When the call actually began, to the second.
+    #:
+    #: `call_date` above is a date with no time of day, because that is the
+    #: shape the voice UI renders verbatim. The source has always sent a full
+    #: instant and it was being discarded, which is why every call reached the
+    #: CRM stamped midnight -- `occurred_at` had to be guessed as
+    #: "{call_date}T00:00:00Z".
+    #:
+    #: Added alongside `call_date` rather than replacing it: changing that
+    #: column's shape would change what the UI displays, and the two answer
+    #: different questions. Nullable, because a source may not supply a time
+    #: and because every row predating this column has none -- readers fall
+    #: back to the old midnight approximation when it is absent.
+    call_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     duration: Mapped[str] = mapped_column(String, default="")    # "M:SS"
     transcript: Mapped[str] = mapped_column(Text, default="")
     # BT Cloud recording content URL, captured at fetch time — lets GET /recordings/{id}/audio
@@ -114,6 +130,27 @@ class Recording(Base):
     #   pending_approval -- the CRM is holding it for a coordinator
     #   sent             -- a coordinator approved it and the record exists
     #   rejected         -- a coordinator declined it; nothing was created
+    # What the CRM says this call is about, case-wise. Two distinct things in
+    # one column, told apart by `status`:
+    #
+    #   {"status": "suggested", "case_ref": ..., "confidence": 87,
+    #    "band": "likely", "reasons": [...], "alternatives": [...],
+    #    "at": "..."}
+    #       -- the CRM's own arithmetic, returned on the submission ack. A
+    #          guess. Nothing has been linked and nobody has looked at it.
+    #
+    #   {"status": "confirmed", "case_ref": ..., "at": "..."}
+    #       -- a coordinator approved this call against that case. A fact,
+    #          arriving on the CRM callback.
+    #
+    # Kept in one column precisely so the two cannot be displayed as the same
+    # thing: anything reading it has to look at `status` to say anything at
+    # all. A confirmed value is never overwritten by a later suggestion --
+    # see `api.crm_callback` and `pipeline`.
+    #
+    # NULL means the CRM has said nothing about this call.
+    crm_case: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
     crm_status: Mapped[str] = mapped_column(String, default="none")
     crm_reference: Mapped[str | None] = mapped_column(String, nullable=True)  # PW-R-... referral ref, or the case_ref
     # POST /intake/activity's own reference (e.g. "PW-A-2026-0009") — a separate

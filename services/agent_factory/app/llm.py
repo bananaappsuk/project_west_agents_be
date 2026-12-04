@@ -9,6 +9,7 @@ runs without a paid key — it switches to the live LLM automatically once a rea
 from __future__ import annotations
 
 import re
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -327,6 +328,18 @@ class CallerIdentity(BaseModel):
             "Often not the number they are ringing from. Empty if none is given."
         ),
     )
+    caller_email_stated: str = Field(
+        default="",
+        description=(
+            "An email address given on the call, assembled into its normal "
+            "written form. Callers spell these out rather than saying them as "
+            "one word — 'T-A-Y-O, the number's 45, at hotmail dot com' is "
+            "tayo45@hotmail.com — so join up what was spelled and drop the "
+            "spelling aids ('H for Harry' contributes h). Only what was "
+            "actually said: never complete a half-given address, and never use "
+            "an address belonging to Project West itself. Empty if none."
+        ),
+    )
     mentioned_names: list[str] = Field(
         default_factory=list,
         description=(
@@ -345,7 +358,18 @@ class CallerIdentity(BaseModel):
 
 
 class CallAnalysis(CrmFields, CallerIdentity):
-    summary: str = Field(description="One-line summary of what the call was about")
+    # The description reaches the model: it is part of the schema handed to
+    # `with_structured_output`, so it has to agree with the system prompt or
+    # the two pull against each other. Both used to say "one line", which is
+    # why summaries dropped what was asked, what was agreed and who was to act.
+    summary: str = Field(
+        description=(
+            "What happened on the call, in as many sentences as it genuinely "
+            "takes (typically 2-5): who rang and about whom, what they asked, "
+            "what they were told, anything agreed, and anything left "
+            "outstanding. Do not pad a short call to reach a length."
+        )
+    )
     # Same controlled vocabulary as email (taxonomy.py) — PW classifies both channels
     # into Reference 1 of the capability brief, not into channel-specific categories.
     category: taxonomy.Category = Field(
@@ -383,6 +407,7 @@ def analyze_call(call: dict) -> CallAnalysis:
     if result.intent == "REFERRAL" and _REFERRAL_REF_RE.search(text):
         result.intent = "NONE"
     _tidy_identity(result, call)
+    _tidy_schedule(result, call)
     return result
 
 
@@ -391,6 +416,12 @@ def analyze_call(call: dict) -> CallAnalysis:
 #: paragraph where a name goes, or a hundred entries in a list.
 _IDENTITY_MAX_LEN = 150
 _IDENTITY_MAX_ITEMS = 20
+
+#: The fewest digits a callback number can have and still be one. Nine is the
+#: UK subscriber line -- what is left of "+447736566681" once the country or
+#: trunk prefix is taken off -- so it is both the shortest honest number and
+#: the length the same-line comparison below already uses.
+_PHONE_MIN_DIGITS = 9
 
 
 def _digits(value: str) -> str:
@@ -401,6 +432,40 @@ def _digits(value: str) -> str:
     rather than on anything a caller did.
     """
     return re.sub(r"\D", "", value or "")
+
+
+#: Deliberately plain. This decides whether a string is *shaped* like an
+#: address, not whether it is deliverable -- the domain check in the guard is
+#: what ties it to the call, and a coordinator confirms it either way.
+_EMAIL_RE = re.compile(r"[a-z0-9._%+\-]+@[a-z0-9\-]+(?:\.[a-z0-9\-]+)+")
+
+#: Mailboxes that belong to an organisation rather than a person. The centre's
+#: own address is read out on calls ("send it to info@..."), and an address
+#: heard on a call is not necessarily the caller's. Matched on the local part
+#: alone, so this holds for any organisation's domain and needs no setting
+#: naming Project West's.
+_ORG_MAILBOXES = frozenset({
+    "info", "admin", "enquiries", "enquiry", "referrals", "referral",
+    "contact", "contactus", "hello", "office", "support", "help",
+    "reception", "accounts", "finance", "bookings", "noreply", "no-reply",
+    "donotreply", "mail", "team",
+})
+
+
+def _spoken_form(text: str) -> str:
+    """A transcript with a spoken "dot" written as one, lower-cased.
+
+    Only that. An earlier version also closed up every "x. y" into "x.y", to
+    catch a transcript that split a domain -- but a sentence ending in a
+    domain is far commoner than a split one, and gluing turned "at
+    hotmail.com. So" into "hotmail.com.so", which made the real domain look
+    like the prefix of a longer one and failed every genuine address in the
+    sample. Transcripts in hand render domains closed up already.
+
+    The cost is a transcript that does split a domain across a space: its
+    address is not confirmed and is dropped. That is the safe direction.
+    """
+    return re.sub(r"\s+dot\s+", ".", (text or "").lower())
 
 
 def _tidy_identity(result: CallAnalysis, call: dict | None = None) -> None:
@@ -444,30 +509,102 @@ def _tidy_identity(result: CallAnalysis, call: dict | None = None) -> None:
     # might ring. An empty field costs nothing; a plausible wrong one is a call
     # to a stranger about a family's case.
     #
-    # Two tests, both on digits because the two values reach us formatted
-    # differently, and both decided here rather than asked of the prompt -- the
-    # prompt already says "only a number spoken aloud" and this came back anyway:
+    # Three tests. The last two are on digits, because the two values reach us
+    # formatted differently; all three are decided here rather than asked of the
+    # prompt -- the prompt already says "only a number spoken aloud" and these
+    # came back anyway:
     #
+    #   0. it is not shaped like a phone number at all; or
     #   1. it is the line they rang on, in any format; or
     #   2. its digits appear nowhere in the transcript.
     #
-    # (2) is the decisive one, and it is deliberately strict: a number genuinely
-    # spoken is in the words. The cost is a caller who says it digit by digit in
-    # a transcript that spells them out ("oh seven seven double oh") -- that is
-    # dropped too. A false blank is recoverable, because the recording and the
-    # transcript are both still there for a coordinator to read.
-    stated = _digits(getattr(result, "contact_number_stated", ""))
-    if stated:
+    # (0) was added after a real call put "TAYO,45@hotmail.com" in this field.
+    # The model had the caller's email address and, before `caller_email_stated`
+    # existed, no honest place to put it, so it used the nearest-looking box.
+    # Tests (1) and (2) both passed it: its digits are "45", and "45" was indeed
+    # said aloud. Worse, a value with NO digits -- a bare name -- left `stated`
+    # empty and skipped the guard entirely.
+    #
+    # So the shape is decided before anything else, on two plain facts: an "@"
+    # means somebody has put an address here, and a phone number has at least
+    # as many digits as a subscriber line. The same nine the same-line test
+    # below compares on, named once so the two cannot drift apart.
+    #
+    # (2) is the decisive one of the remaining pair, and it is deliberately
+    # strict: a number genuinely spoken is in the words. The cost is a caller
+    # who says it digit by digit in a transcript that spells them out ("oh
+    # seven seven double oh") -- that is dropped too. A false blank is
+    # recoverable, because the recording and the transcript are both still
+    # there for a coordinator to read.
+    raw = getattr(result, "contact_number_stated", "") or ""
+    stated = _digits(raw)
+    if "@" in raw or len(stated) < _PHONE_MIN_DIGITS:
+        result.contact_number_stated = ""
+    else:
         dialled = _digits((call or {}).get("phone", ""))
         same_line = bool(dialled) and (
             stated == dialled
             # A UK number written "+447736566681" and "07736566681" differs in
             # its prefix only; the last nine digits are the subscriber's line.
-            or (len(stated) >= 9 and len(dialled) >= 9 and stated[-9:] == dialled[-9:])
+            # `stated` is already known to be long enough by the shape test.
+            or (
+                len(dialled) >= _PHONE_MIN_DIGITS
+                and stated[-_PHONE_MIN_DIGITS:] == dialled[-_PHONE_MIN_DIGITS:]
+            )
         )
         spoken = stated in _digits(call.get("transcript", "") if call else "")
         if same_line or not spoken:
             result.contact_number_stated = ""
+
+    # ── the email guard ─────────────────────────────────────────────────────
+    #
+    # Same reasoning as the number above, and the same answer: keep it only if
+    # the call bears it out, because a plausible wrong address is worse than
+    # none. An address is not copied from context the way the dialled number
+    # was, but it has a harder problem -- nobody says an address as one word.
+    # They spell it ("T-A-Y-O, the number's 45, at hotmail dot com"), so the
+    # model has to assemble it, and assembling is where it can invent.
+    #
+    # Three tests, all of which must pass:
+    #
+    #   1. it is shaped like an address;
+    #   2. the DOMAIN appears in what was said. A domain is the part a caller
+    #      says as a word rather than spells, so it is the part a transcript
+    #      actually contains -- and an invented "@gmail.co.uk" for a call that
+    #      said gmail.com is caught here. The local part cannot be checked the
+    #      same way: it is spelled letter by letter and so is not in the text
+    #      in assembled form, which is the known limit of this guard and the
+    #      reason the field is advisory and shown for a person to confirm;
+    #   3. it is not a generic organisational mailbox. Staff read the centre's
+    #      own address out ("email us at info@...") and a model hearing one
+    #      address on the call may offer it as the caller's.
+    #
+    # Checked against a normalised transcript so "hotmail dot com" and
+    # "hotmail. com" both count as containing "hotmail.com".
+    email = (getattr(result, "caller_email_stated", "") or "").strip().lower()
+    result.caller_email_stated = ""
+    if email and len(email) <= _IDENTITY_MAX_LEN and _EMAIL_RE.fullmatch(email):
+        local, _, domain = email.partition("@")
+        said = _spoken_form(call.get("transcript", "") if call else "")
+        # Two tests, not a plain substring one. "hotmail.co" sits inside
+        # "hotmail.co.uk", so a domain the model truncated would otherwise be
+        # confirmed by the very text that contradicts it.
+        #
+        #   present:   it appears, and does not run straight on into more
+        #              domain characters ("gmail.community");
+        #   not short: the transcript does not continue it with another label
+        #              (".uk"), which would mean the real domain is longer.
+        #
+        # A sentence ending at the domain -- "at hotmail.com. So" -- passes
+        # both, because the full stop is followed by a space.
+        quoted = re.escape(domain)
+        confirmed = bool(
+            domain
+            and re.search(quoted + r"(?![a-z0-9\-])", said)
+            and not re.search(quoted + r"\.[a-z]{2,}", said)
+        )
+        if confirmed and local not in _ORG_MAILBOXES:
+            result.caller_email_stated = email
 
     for field in ("mentioned_names", "mentioned_references"):
         seen: set[str] = set()
@@ -484,6 +621,102 @@ def _tidy_identity(result: CallAnalysis, call: dict | None = None) -> None:
         setattr(result, field, out)
 
 
+# ── the reschedule date ─────────────────────────────────────────
+#
+# Kept apart from `_tidy_identity`, which answers who was ringing. When they
+# want to come in is a different question and this is its own guard.
+
+
+def _call_day(call: dict | None) -> date | None:
+    """The day the call happened, from the record and never from the words.
+
+    `call_date` is the phone system's own date for the call, carried through
+    the pipeline as "YYYY-MM-DD" text. Anything that is not that shape gives
+    None, and a None here means the guard below has nothing to check against.
+    """
+    raw = str((call or {}).get("call_date") or "")[:10]
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _written_day(day: date) -> str:
+    """"Wednesday 2 December 2026" -- for the prompt, not for storage.
+
+    Built from the parts rather than one strftime because the directive for a
+    day without a leading zero differs between platforms (%-d, %#d), and a
+    prompt that reads "Wednesday 02 December" on one machine and "Wednesday 2
+    December" on another is a difference nobody chose.
+    """
+    return f"{day.strftime('%A')} {day.day} {day.strftime('%B %Y')}"
+
+
+def _as_day(value: str) -> date | None:
+    """The date part of an ISO 8601 instant, or None if it is not one.
+
+    Accepts the shapes the model actually returns: a bare date, a date and
+    time, and a trailing "Z" for UTC, which `fromisoformat` rejects before
+    3.11 and which costs nothing to normalise here.
+    """
+    text = (value or "").strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text).date()
+    except ValueError:
+        pass
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _tidy_schedule(result: CallAnalysis, call: dict | None = None) -> None:
+    """Drop a requested session time the call does not support, in place.
+
+    The same shape of guard as the callback number and the email address above,
+    and for the same reason: what the model returns here is acted on, so a
+    plausible wrong value costs more than a blank.
+
+    Measured over every reschedule the CRM holds, this field has never once
+    been right. All six landed in 2023 -- one of them on a Tuesday, for a
+    caller who had asked for "this Sunday" -- because the prompt never told the
+    model what day the call was, so "this Sunday" was counted from whenever its
+    training data takes now to be. The prompt now carries the date; this is the
+    half that does not depend on the model having used it.
+
+    Two tests, and both have to pass:
+
+      1. it parses as a date at all. The CRM wants ISO 8601 and validates it on
+         approval, so prose here fails at the CRM's door anyway -- better to
+         drop it while a coordinator can still see the field is empty and go to
+         the recording.
+      2. it is not before the day of the call. A reschedule moves a session
+         forward; a date behind the call is not a near miss but an impossibility,
+         and the one shape of error that can be caught without knowing what was
+         said. Same day is allowed, because "can we make it this afternoon" is
+         an ordinary thing to ask.
+
+    What this cannot catch is a wrong date in the right direction -- "next
+    Tuesday" read as the Tuesday after. That is left to the coordinator, with
+    the whole recording in front of them, which is what the review queue is for.
+
+    A call with no usable date of its own fails (2) for want of anything to
+    compare against, so the value is dropped. That is the same answer the other
+    two guards give to anything they cannot check.
+    """
+    stated = (getattr(result, "preferred_start_at", "") or "").strip()
+    if not stated:
+        return
+    asked = _as_day(stated)
+    day = _call_day(call)
+    if asked is None or day is None or asked < day:
+        result.preferred_start_at = ""
+
+
 def _analyze_call_llm(call: dict) -> CallAnalysis:
     from langchain_core.messages import HumanMessage, SystemMessage
     from langchain_openai import ChatOpenAI
@@ -492,11 +725,25 @@ def _analyze_call_llm(call: dict) -> CallAnalysis:
     analyzer = llm.with_structured_output(CallAnalysis)
     system = (
         "You triage recorded inbound phone calls for Project West, a UK family-services "
-        "organisation (supervised family time, referrals, safeguarding). Give a one-line "
+        "organisation (supervised family time, referrals, safeguarding). Give a "
         "summary, a priority (High/Medium/Low), a safeguarding/escalation risk "
         "(High/Medium/Low), the caller sentiment (Positive/Neutral/Negative), whether a "
         "follow-up is needed, and — if so — a short suggested reply that is formal, professional and empathetic, addressed "
         "to the caller by first name. Set confidence 0-1.\n\n"
+        "The `summary` is read by a coordinator who will not listen to the "
+        "recording, so it has to carry the call rather than label it. Cover, "
+        "in whatever order reads naturally:\n"
+        "- who rang, and who they are ringing about;\n"
+        "- what they asked for or raised;\n"
+        "- what they were told, including anything they were asked to do;\n"
+        "- anything agreed, and who is to act on it;\n"
+        "- anything left unresolved or awaiting someone else.\n"
+        "Usually 2-5 sentences. Let a genuinely simple call be short — padding "
+        "a one-minute call to five sentences buries the point as surely as "
+        "compressing a ten-minute one. Write continuous prose, not headings or "
+        "bullet points. Include only what was actually said: do not infer an "
+        "outcome that was never reached, and do not repeat the transcript "
+        "verbatim.\n\n"
         "Write every piece of free text you produce — the summary and any "
         "suggested reply — in British English spelling and usage (organise, "
         "recognise, behaviour, apologise, programme, enquiry; DD/MM/YYYY dates) and "
@@ -526,7 +773,11 @@ def _analyze_call_llm(call: dict) -> CallAnalysis:
         "- CASE_COMMUNICATION: an update, question, or general contact about an existing "
         "case (a case reference like PW-2026-0001 may be mentioned).\n"
         "- RESCHEDULE: asking to move a session/appointment to a different time. Also set "
-        "preferred_start_at (ISO 8601) if a new time is proposed.\n"
+        "preferred_start_at (ISO 8601) if a new time is proposed. Work out any relative "
+        "day — \"this Sunday\", \"next Tuesday\", \"tomorrow\" — from the call date "
+        "given above and from nothing else; you do not otherwise know what today is. A "
+        "reschedule moves a session forward, so the answer is on or after that date. "
+        "Leave it blank rather than guess.\n"
         "- CANCEL: asking to cancel a session/appointment.\n"
         "- NONE: none of the above.\n"
         "Never invent a case reference, meeting reference, or name that isn't literally "
@@ -541,6 +792,14 @@ def _analyze_call_llm(call: dict) -> CallAnalysis:
         "Only a number spoken in the transcript counts. The caller's line is "
         "already known and is shown above for context only — never copy it into "
         "this field. If no number is spoken, leave it blank.\n"
+        "- caller_email_stated: an email address given on the call, written out "
+        "normally. Callers spell these rather than say them, so join up what was "
+        "spelled and drop the aids: 'T-A-Y-O, the number's 45, at hotmail dot "
+        "com' is tayo45@hotmail.com, and 'H for Harry' contributes h. Use only "
+        "the domain actually said. Never complete a half-given address, never "
+        "guess the spelling of a part that was not spelled, and never use an "
+        "address belonging to Project West itself — the staff member reading "
+        "theirs out is not the caller's address. Blank if none is given.\n"
         "- mentioned_names: every other person named — children, family, social "
         "workers, solicitors.\n"
         "- mentioned_references: any reference, code or number quoted that might "
@@ -552,8 +811,23 @@ def _analyze_call_llm(call: dict) -> CallAnalysis:
         "checks these against the case record, so a blank is harmless and an invention "
         "sends a call to the wrong family."
     )
+    # The day of the call, written out in full. Without it a model asked for a
+    # date has no anchor to count from, and "this Sunday" comes back as a day in
+    # whenever its training data takes now to be: measured over every reschedule
+    # in the CRM, all six landed in 2023, one of them on a Tuesday.
+    #
+    # The weekday is spelled out as well as the date, because the relative days
+    # callers actually use are weekdays. Working out that 2026-12-02 is a
+    # Wednesday is a second thing to get wrong and it costs nothing to say.
+    #
+    # Left out entirely when the record carries no usable date, rather than
+    # guessed at. `_tidy_schedule` then drops whatever comes back, because a
+    # date that cannot be checked against the call is not one to act on.
+    day = _call_day(call)
+    when = f"Call made on: {_written_day(day)}\n" if day else ""
     human = (
         f"Caller: {call.get('caller')} ({call.get('phone')})\n"
+        f"{when}"
         f"Handled by: {call.get('agent')}\nDuration: {call.get('duration')}\n\n"
         f"Transcript excerpt:\n{call.get('transcript')}"
     )

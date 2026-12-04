@@ -177,7 +177,8 @@ class _Row:
             summary="", category="unclassified", flags=[], route="", priority="Medium",
             risk="Low", sentiment="Neutral", needs_reply=False, ai_reply="",
             reply_status="none", analysis_status="done", intent="NONE",
-            crm_status="none", crm_reference=None, status="new", created_at=None,
+            crm_status="none", crm_reference=None, activity_ref=None,
+            status="new", created_at=None,
             extracted=None,
         )
         defaults.update(kw)

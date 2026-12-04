@@ -46,6 +46,13 @@ _IDENTITY_FIELDS = (
     "caller_name_stated",
     "date_of_birth",
     "contact_number_stated",
+    # Advisory, like the rest of this tuple: what the call sounded like, for a
+    # coordinator to confirm. It rides here rather than in the CRM's own
+    # `participant_email`, which is a validated `EmailStr` -- an address the
+    # model assembled imperfectly would 422 the submission and lose the whole
+    # call, and losing a call to save a field is the wrong trade. The CRM
+    # reads this key when matching, so nothing is given up by keeping it here.
+    "caller_email_stated",
     "mentioned_names",
     "mentioned_references",
 )
@@ -90,6 +97,51 @@ def _submission_outcome(ack: dict, *, created_reference: str | None) -> tuple[st
     if ack.get("applied"):
         return "sent", ack.get("applied_reference") or activity_ref
     return "pending_approval", activity_ref
+
+
+#: How many candidate cases are kept from an ack. The CRM already caps its own
+#: list; this is a second bound so a CRM that changed its mind cannot make this
+#: agent store an unbounded list on every call.
+_MAX_SUGGESTIONS = 5
+
+#: The keys kept from each candidate. A whitelist, like `schemas._EXTRACTED_KEYS`
+#: and `orchestration.SAFE_OUTPUT_KEYS`: the CRM is a separate system and a
+#: field it adds later must not start being stored here without anyone deciding
+#: that it should.
+_SUGGESTION_KEYS = (
+    "case_ref",
+    "family_name",
+    "primary_contact_name",
+    "status",
+    "confidence",
+    "band",
+    "reasons",
+)
+
+
+def _suggestions_of(ack: dict) -> list[dict]:
+    """The CRM's case suggestions from a submission ack, made safe to store.
+
+    Defensive about every level, because this is a different system's HTTP
+    response and the agent must not fail a call over the shape of an advisory
+    field: a non-list, a list of non-dicts, a missing key and an absent field
+    all come back as [].
+
+    `case_id` is deliberately not kept. It is the CRM's internal row id, it is
+    not meaningful here, and the reference is what a person reads and what
+    every other field on this row is keyed by.
+    """
+    raw = ack.get("match_suggestions")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for item in raw[:_MAX_SUGGESTIONS]:
+        if not isinstance(item, dict) or not item.get("case_ref"):
+            continue
+        kept = {k: item[k] for k in _SUGGESTION_KEYS if item.get(k) not in (None, "", [])}
+        if kept.get("case_ref"):
+            out.append(kept)
+    return out
 
 
 def _children(value) -> list[dict]:
@@ -150,6 +202,97 @@ def identity_of(analysis: dict) -> dict:
     return out
 
 
+#: A caller-ID "name" with no letters in it and this many digits is a phone
+#: number, not a name. Seven is the shortest UK local number; below that a
+#: string of digits is more likely a room or extension somebody genuinely
+#: typed as their name, and guessing would be worse than leaving it.
+_NUMBER_NAME_MIN_DIGITS = 7
+
+
+def _is_a_number_not_a_name(value: str) -> bool:
+    """Whether a caller-ID "name" is really just the number again.
+
+    RingCentral supplies no CallerID name for the overwhelming majority of
+    inbound calls -- 91 of 96 on this deployment -- and `bt_client` falls back
+    to the number when it is missing. That fallback is right for a value that
+    has to be *something*, but it means the CRM's "who was on this call" column
+    shows a phone number for almost every call.
+    """
+    text = (value or "").strip()
+    if not text or any(ch.isalpha() for ch in text):
+        return False
+    return sum(ch.isdigit() for ch in text) >= _NUMBER_NAME_MIN_DIGITS
+
+
+def participant_name(caller: str, analysis: dict) -> str | None:
+    """Who to show as the person on this call.
+
+    The caller-ID name when there is a real one, otherwise the name the caller
+    gave for themselves on the call, otherwise nothing.
+
+    Deliberately not "prefer the spoken name": a caller-ID name comes from the
+    phone network and the spoken one comes from a transcription of somebody
+    saying it, so the network's wins whenever there is one. This only fills a
+    gap that was previously filled with the number.
+
+    Nothing is invented. A call where the phone system gave no name and the
+    caller never said one returns None, and the CRM shows the number in the
+    column that is actually for a number.
+    """
+    caller = (caller or "").strip()
+    if caller and not _is_a_number_not_a_name(caller):
+        return caller
+    # Either the phone system gave a number where a name goes, or it gave
+    # nothing at all. Both are the same gap, and the caller's own words are
+    # the only thing available to fill it.
+    stated = str(analysis.get("caller_name_stated") or "").strip()
+    # The CRM's column is 150 characters; a longer value would be refused at
+    # the door and lose the whole submission over a display field.
+    return stated[:150] if stated else None
+
+
+def suggested_case(suggestions: list[dict]) -> dict | None:
+    """The CRM's best guess at this call's case, in the shape the row stores.
+
+    The single definition of what a *suggested* `crm_case` looks like, so the
+    screen that reads it and the code that writes it cannot drift -- the same
+    reason `identity_of` is public.
+
+    None when there is nothing to suggest, so an absent opinion and a weak one
+    stay different things: the column being NULL means the CRM said nothing,
+    not that it looked and shrugged.
+
+    `status` is set here and nowhere else on this path, and it is always
+    "suggested". A confirmation is written only by `api.crm_callback`, from a
+    callback carrying a coordinator's decision, and nothing in this module can
+    produce one.
+    """
+    if not suggestions:
+        return None
+    best, *rest = suggestions
+    out = {
+        "status": "suggested",
+        "case_ref": best.get("case_ref"),
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+    for key in ("family_name", "confidence", "band", "reasons"):
+        if best.get(key) not in (None, "", []):
+            out[key] = best[key]
+    # The runners-up, deliberately kept. A coordinator reading "87% -- Okafor"
+    # with no idea that "Okafor-Smith" scored 81 is being shown a decision
+    # where there was a close call.
+    if rest:
+        out["alternatives"] = [
+            {
+                k: c[k]
+                for k in ("case_ref", "family_name", "confidence", "band")
+                if c.get(k) not in (None, "", [])
+            }
+            for c in rest
+        ]
+    return out
+
+
 def _enum_or_none(value: str, allowed: set[str]) -> str | None:
     v = (value or "").strip().upper()
     return v if v in allowed else None
@@ -169,9 +312,34 @@ def _duration_seconds(duration: str) -> int | None:
     return seconds
 
 
+def _source_payload(agent: str, recording_key: str) -> dict:
+    """The sender's own context for a submission, which a reviewer never edits.
+
+    `recording_key` is where this call's audio sits in the Backblaze bucket the
+    Voice Agent and the CRM share. It goes here, and not among the top-level
+    identity fields, for two reasons: it is infrastructure rather than anything
+    a coordinator should be asked to check, and the CRM review screen hides
+    `source_payload`, so an object key cannot end up on screen or in an edited
+    payload.
+
+    The CRM will not read a key that is outside the folder this agent writes to
+    -- see pw-crm-be app/services/agent_link.py -- so a wrong value here fails
+    closed, as "no recording", rather than reaching into the shared bucket.
+
+    Omitted entirely when there is no archived audio, rather than sent as "":
+    an absent key and an empty one mean the same thing, and the absent one
+    cannot be mistaken for a key that failed to resolve.
+    """
+    payload = {"handled_by": agent}
+    if recording_key:
+        payload["recording_key"] = recording_key
+    return payload
+
+
 async def _log_activity(*, occurred_at: str, summary: str, outcome: str,
                          outcome_reference: str | None, case_ref: str | None,
-                         caller: str, phone: str, duration: str, ext_id: str) -> str | None:
+                         caller: str | None, phone: str, duration: str, ext_id: str,
+                         source_payload: dict | None = None) -> str | None:
     """POST /intake/activity — best-effort, never raises. Returns activity_ref or None.
     Called once per recording regardless of outcome (see module docstring)."""
     payload = {
@@ -182,12 +350,16 @@ async def _log_activity(*, occurred_at: str, summary: str, outcome: str,
         "outcome": outcome,
         "outcome_reference": outcome_reference,
         "case_ref": case_ref,
-        # Real caller ID/name only — never a phone-shaped placeholder borrowed from a
-        # different channel (per the CRM team's own warning while testing this).
+        # A name, or nothing. The caller-ID name where the phone system gave
+        # one, otherwise the name the caller gave on the call -- see
+        # `participant_name`. Never the number: that is what
+        # `participant_phone` below is for, and a number in both columns is
+        # how this row came to say a phone number under "who called".
         "participant_name": caller or None,
         "participant_phone": phone or None,
         "duration_seconds": _duration_seconds(duration),
         "external_ref": ext_id,
+        "source_payload": source_payload,
     }
     try:
         res = await crm_client.submit_activity(payload)
@@ -197,8 +369,38 @@ async def _log_activity(*, occurred_at: str, summary: str, outcome: str,
         return None
 
 
-async def after_call_analysis(recording_payload: dict, analysis: dict) -> tuple[str, str | None, str | None]:
-    """Returns (crm_status, crm_reference, activity_ref). crm_status is
+async def after_call_analysis(
+    recording_payload: dict,
+    analysis: dict,
+    *,
+    recording_key: str = "",
+    call_started_at: datetime | None = None,
+) -> tuple[str, str | None, str | None, list[dict]]:
+    """Returns (crm_status, crm_reference, activity_ref, match_suggestions).
+
+    `recording_key` is the object key of this call's archived audio, passed
+    separately rather than on `recording_payload` because that dict is also
+    what goes to the model, and a storage key is not something to put in a
+    prompt.
+
+    `call_started_at` is when the call actually began, and is passed the same
+    way and for the same reason. Optional: a recording stored before the field
+    existed has none, and so does a source that supplies no time, in which case
+    `occurred_at` falls back to midnight on `call_date` exactly as it always
+    did.
+
+    `match_suggestions` is the CRM's answer to "which case was this probably
+    about": candidate cases, best first, each with a confidence out of 100 and
+    the reasons behind it. Empty whenever the CRM did not offer one, including
+    every CRM old enough not to know the field -- it rides back on the
+    submission ack, so an older CRM simply omits it and this reads `[]`.
+
+    It is a *suggestion*. Nothing has been linked and no case has been
+    confirmed; the confirmation, if a coordinator makes one, arrives later on
+    the existing callback. Anything storing or displaying this has to keep the
+    two apart -- see `models.Recording.crm_case`.
+
+    crm_status is
     "none" | "pending_approval" | "sent" | "failed" — the submission outcome.
     activity_ref is the separate POST /intake/activity reference, set whenever
     CRM sync is enabled at all (independent of crm_status).
@@ -217,7 +419,7 @@ async def after_call_analysis(recording_payload: dict, analysis: dict) -> tuple[
     DB transaction/session (see pipeline.py's `_run`), never holding a pooled
     connection open for however long the CRM API takes to respond."""
     if not settings.crm_enabled:
-        return "none", None, None
+        return "none", None, None, []
 
     intent = analysis.get("intent") or "NONE"
     ext_id = recording_payload.get("ext_id")
@@ -228,19 +430,36 @@ async def after_call_analysis(recording_payload: dict, analysis: dict) -> tuple[
     duration = recording_payload.get("duration")
     summary = analysis.get("summary") or ""
 
-    # call_date is a date only (no time-of-day is captured upstream); midnight
-    # UTC is an approximation, not the actual call time. occurred_at is
-    # required by the CRM's schema, so fall back to "now" if call_date is
-    # somehow blank rather than send a null.
-    occurred_at = (
-        f"{call_date}T00:00:00Z" if call_date
-        else datetime.now(timezone.utc).isoformat()
-    )
+    # When the call happened, best source first.
+    #
+    # `call_started_at` is the real instant, now that the source's time of day
+    # is no longer discarded at fetch. `call_date` is a date with no time, so
+    # it can only say midnight -- an approximation, and the reason every call
+    # used to appear in the CRM stamped 00:00. "Now" is the last resort and is
+    # the worst of the three: it is why a handful of calls reached the CRM
+    # dated the day they were submitted rather than the day they happened, on
+    # rows whose `call_date` was still blank at that moment. It stays only
+    # because `occurred_at` is required by the CRM's schema and a null would be
+    # rejected outright.
+    if call_started_at is not None:
+        occurred_at = call_started_at.isoformat()
+    elif call_date:
+        occurred_at = f"{call_date}T00:00:00Z"
+    else:
+        occurred_at = datetime.now(timezone.utc).isoformat()
+
+    # Who to put in the CRM's "who was on this call" column. Worked out once,
+    # so the acting submission and the activity log cannot disagree about it.
+    display_name = participant_name(caller, analysis)
 
     outcome = "NO_ACTION"
     outcome_reference: str | None = None
     case_ref: str | None = None
     crm_status, crm_reference = "none", None
+    # Which case the CRM thinks this call was about. Filled from whichever
+    # submission ack comes back; stays empty if the CRM offered nothing, or is
+    # old enough not to know the field.
+    suggestions: list[dict] = []
 
     try:
         if intent == "REFERRAL":
@@ -260,10 +479,14 @@ async def after_call_analysis(recording_payload: dict, analysis: dict) -> tuple[
                 "child_lives_with": analysis.get("child_lives_with") or None,
                 "requesting_adult_name": analysis.get("requesting_adult_name") or None,
                 "relationship_to_child": analysis.get("relationship_to_child") or None,
-                "source_payload": {"call_ext_id": ext_id, "handled_by": agent},
+                "source_payload": {
+                    "call_ext_id": ext_id,
+                    **_source_payload(agent, recording_key),
+                },
                 **identity_of(analysis),
             }
             res = await crm_client.submit_referral(payload)
+            suggestions = _suggestions_of(res)
             # Normally the CRM is holding this for a coordinator and has
             # created no referral, so the review item is the only reference
             # there is. `reference` covers a CRM from before the gate.
@@ -296,12 +519,13 @@ async def after_call_analysis(recording_payload: dict, analysis: dict) -> tuple[
                 "participant_address": phone,
                 "duration_seconds": _duration_seconds(duration),
                 "external_ref": ext_id,
-                "source_payload": {"handled_by": agent},
+                "source_payload": _source_payload(agent, recording_key),
                 **identity_of(analysis),
             }
             if analysis.get("preferred_start_at"):
                 payload["preferred_start_at"] = analysis["preferred_start_at"]
             res = await crm_client.submit_change_request(payload)
+            suggestions = _suggestions_of(res)
             crm_status, crm_reference = _submission_outcome(
                 res, created_reference=case_ref
             )
@@ -340,13 +564,19 @@ async def after_call_analysis(recording_payload: dict, analysis: dict) -> tuple[
                 # in front of the reviewer rather than here.
                 "summary": summary or _NO_SUMMARY,
                 "duration_seconds": _duration_seconds(duration),
-                "participant_name": caller,
+                # The name, not the number. A call filed against a case shows
+                # this as the person who rang, and for most calls the phone
+                # system gives no name, so `caller` was the number -- see
+                # `participant_name`. The number is still sent, in
+                # `participant_address`, which is the field for it.
+                "participant_name": display_name,
                 "participant_address": phone,
                 "external_ref": ext_id,
-                "source_payload": {"handled_by": agent},
+                "source_payload": _source_payload(agent, recording_key),
                 **identity_of(analysis),
             }
             res = await crm_client.submit_communication(payload)
+            suggestions = _suggestions_of(res)
             crm_status, crm_reference = _submission_outcome(
                 res, created_reference=case_ref
             )
@@ -363,6 +593,7 @@ async def after_call_analysis(recording_payload: dict, analysis: dict) -> tuple[
     activity_ref = await _log_activity(
         occurred_at=occurred_at, summary=summary, outcome=outcome,
         outcome_reference=outcome_reference, case_ref=case_ref,
-        caller=caller, phone=phone, duration=duration, ext_id=ext_id,
+        caller=display_name, phone=phone, duration=duration, ext_id=ext_id,
+        source_payload=_source_payload(agent, recording_key),
     )
-    return crm_status, crm_reference, activity_ref
+    return crm_status, crm_reference, activity_ref, suggestions
