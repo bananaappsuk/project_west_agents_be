@@ -357,6 +357,58 @@ async def dismiss_reply(email_id: str, claims: dict = Depends(require(WRITE)), s
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+#: Run states that mean "an attempt for this email is already in flight" rather
+#: than "this reply was refused". A conflict, not an unprocessable entity: the
+#: caller's correct response is to wait and watch the review queue, not to edit
+#: the draft and submit it again.
+_REPLY_IN_FLIGHT = frozenset({
+    WorkflowState.CREATED,
+    WorkflowState.RUNNING,
+    WorkflowState.APPROVED,
+    WorkflowState.RETRY_SCHEDULED,
+})
+
+
+def _reply_not_queued(run) -> HTTPException:
+    """The status and reason for a reply that did not reach the approval gate.
+
+    Collapsing every non-`awaiting_approval` state into "422, this reply cannot
+    be sent" is what made the original fault undiagnosable. Three genuinely
+    different outcomes came out as one message, two of them not refusals at all,
+    and the fallback said nothing whatsoever: because the engine clears
+    `last_error` on the way into `succeeded`, the state a user reached simply by
+    replying twice to the same email produced a 422 with no reason in it, on a
+    screen whose whole job is to explain why a draft is sitting unsent.
+    """
+    if run.state is WorkflowState.SUCCEEDED:
+        # The reply this run carried has already gone out. Deliberately the same
+        # wording as `prepare_reply`'s own refusal, which the frontend already
+        # maps, so one situation reads as one message however it is arrived at.
+        return HTTPException(
+            status.HTTP_409_CONFLICT,
+            "a reply has already been sent for this email",
+        )
+
+    if run.state in _REPLY_IN_FLIGHT:
+        return HTTPException(
+            status.HTTP_409_CONFLICT, "this reply is already being processed",
+        )
+
+    # A real refusal: `prepare` said no, a reviewer rejected it, the run was
+    # cancelled, or it parked for someone to look at. `last_error` is a stable
+    # code the UI maps to prose and the audit trail carries either way.
+    #
+    # The fallback names the run and its state rather than saying nothing. A
+    # missing reason here is a bug, and the next one should be diagnosable from
+    # the response alone instead of needing the database to find out which run
+    # answered.
+    return HTTPException(
+        status.HTTP_422_UNPROCESSABLE_CONTENT,
+        run.last_error
+        or "this reply cannot be sent (run %s is %s)" % (run.id, run.state.value),
+    )
+
+
 @router.post("/emails/{email_id}/reply", status_code=status.HTTP_202_ACCEPTED)
 async def send_reply(email_id: str, body: ReplyIn, claims: dict = Depends(require(WRITE)), scope: MailboxScope = Depends(mailbox_scope), session: AsyncSession = Depends(get_session)):
     """Submit a reply for approval. This route no longer sends.
@@ -397,13 +449,7 @@ async def send_reply(email_id: str, body: ReplyIn, claims: dict = Depends(requir
         raise HTTPException(status.HTTP_404_NOT_FOUND, "not found") from None
 
     if run.state is not WorkflowState.AWAITING_APPROVAL:
-        # `prepare` refused -- restricted material, a forbidden alias, no mailbox,
-        # a reply already sent. The reason is a stable `send_identity` code the UI
-        # maps to prose, and the refusal is on the run's audit trail either way.
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_CONTENT,
-            run.last_error or "this reply cannot be sent",
-        )
+        raise _reply_not_queued(run)
 
     # Distinct from "draft": a draft is waiting for someone to look at it, this is
     # waiting for someone to release it. The review UI needs to tell them apart.

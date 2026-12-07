@@ -92,6 +92,12 @@ CAPABILITY = "mail"
 #: The gated outbound-reply workflow: a person approves, then it sends.
 REPLY_APPROVAL = "mail.reply_approval"
 
+#: The gated step, in both reply definitions below. Named once because approvals
+#: are recorded against a step name, so code that asks "has this run been approved
+#: yet?" has to agree with the definition about which step that means -- a pair of
+#: string literals that must match is exactly the kind of thing that drifts.
+SEND_STEP = "send"
+
 #: The autonomous outbound-reply workflow. Identical steps and identical
 #: safeguards; what differs is who authorises the send -- the org's standing
 #: auto-reply setting rather than a reviewer. Separate definitions rather than one
@@ -467,7 +473,7 @@ definitions.register(
                 max_attempts=1,
             ),
             StepSpec(
-                name="send",
+                name=SEND_STEP,
                 handler="mail.send_reply",
                 requires_approval=True,
                 consequential=True,
@@ -495,7 +501,7 @@ definitions.register(
                 max_attempts=1,
             ),
             StepSpec(
-                name="send",
+                name=SEND_STEP,
                 handler="mail.send_reply",
                 # Still gated. The gate is satisfied by the standing policy rather
                 # than by a reviewer, but it is the same gate: the handler is not
@@ -537,14 +543,54 @@ async def submit_for_approval(
         payload={"body": body} if body else {},
         idempotency_key=await _attempt_key(email_id),
     )
+
+    # Never carry a run forward past a decision a reviewer has already taken.
+    #
+    # `start` answers a repeat submission with the run that already exists, and
+    # `run_to_completion` will advance whatever it is given -- including a run
+    # sitting at a gate it was *already approved at*, whose handler then runs and
+    # sends. That made this function send mail as a side effect of a call whose
+    # entire contract is that it sends nothing, and it sent the previously
+    # approved text rather than the body this caller passed, because a suppressed
+    # duplicate does not take the new payload. The route then reported the result
+    # as a refusal, so a reply that had just gone out was reported as one that
+    # could not be sent.
+    #
+    # The gate itself was not bypassed -- an approval did exist, for the text that
+    # went out. What was wrong is that queueing a *new* reply resumed an old one,
+    # which is this function's business and not the engine's.
+    if await workflow_repository().approval_for(run.id, SEND_STEP) is not None:
+        return run
+
     return await orch.run_to_completion(run.id, principal=principal)
 
 
-#: Terminal states a reply can be queued again after. `SUCCEEDED` is deliberately
-#: absent -- that reply went out, and a second attempt would send it twice.
-_RETRYABLE: frozenset = frozenset(
-    st for st in TERMINAL if st is not WorkflowState.SUCCEEDED
-)
+#: States in which the run that already exists for an email is the right answer
+#: to a repeat submission: an attempt that is still live, or one a sweep can still
+#: pick up. Returning it is what makes a double-clicked Send button produce one
+#: review item rather than two.
+#:
+#: Everything else rotates the key and starts a clean attempt. `EXCEPTION` and
+#: `SUCCEEDED` were the omissions that mattered, and `SUCCEEDED` was the one users
+#: hit: neither state can be advanced by any sweep, and both used to hold the key
+#: for good, so every later reply to that email was answered with the stale run.
+#: In the `SUCCEEDED` case that answer carried no reason at all -- the engine
+#: clears `last_error` on the way into `succeeded` -- so an email that had been
+#: replied to once could never be replied to again and the screen said only "this
+#: reply cannot be sent".
+#:
+#: Rotating on `SUCCEEDED` does not re-send the old reply. The second attempt is a
+#: new run, and `prepare_reply` refuses it with "a reply has already been sent for
+#: this email" while the row is still `sent` -- the refusal that is written for
+#: exactly this case and was unreachable while the key was held, because duplicate
+#: suppression short-circuits before any step runs.
+_REUSABLE: frozenset = frozenset({
+    WorkflowState.CREATED,
+    WorkflowState.RUNNING,
+    WorkflowState.AWAITING_APPROVAL,
+    WorkflowState.APPROVED,
+    WorkflowState.RETRY_SCHEDULED,
+})
 
 
 async def _attempt_key(email_id: str) -> str:
@@ -557,17 +603,24 @@ async def _attempt_key(email_id: str) -> str:
     `duplicate_suppressed` and the stale failed run. The reply became permanently
     unsendable, and the screen showed the first failure's error again each time.
 
-    So the key carries a generation. It stays `email_id` while that run is still
-    open or has succeeded; once an attempt has ended without sending, the next
-    one takes the following generation and starts cleanly. Found end to end,
-    after a genuine send failure left a reply that could not be retried at all.
+    So the key carries a generation. It stays `email_id` while that attempt is
+    still live (see `_REUSABLE`); once an attempt has ended, or parked somewhere
+    nothing will pick it up again, the next one takes the following generation and
+    starts cleanly.
+
+    Stated as the set of states that may be *reused* rather than the set that may
+    be retried, because the two are not complements: the first version listed the
+    terminal states minus `SUCCEEDED` as retryable, which silently left
+    `SUCCEEDED` and the non-terminal-but-parked `EXCEPTION` holding the key with
+    nothing able to move them. An allow-list cannot acquire that kind of gap by
+    omission -- a state absent from it rotates, which is the safe direction.
     """
     key = email_id
     for generation in range(2, 50):
         existing = await workflow_repository().find_by_idempotency_key(
             definition=REPLY_APPROVAL, idempotency_key=key
         )
-        if existing is None or existing.state not in _RETRYABLE:
+        if existing is None or existing.state in _REUSABLE:
             return key
         key = "%s#%d" % (email_id, generation)
     return key
