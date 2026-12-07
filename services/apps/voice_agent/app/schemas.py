@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from pydantic import BaseModel
 
-from .models import Notification, Recording
+from .models import InternalNote, Notification, Recording
 
 
 # ---- request bodies (match frontend camelCase) ----
@@ -17,6 +17,17 @@ class ReplyDraftIn(BaseModel):
 
 class RelabelIn(BaseModel):
     label: str
+
+
+class InternalNoteIn(BaseModel):
+    """The written internal discussion for one call.
+
+    One field, because that is genuinely all there is: a dictated note and a
+    typed one are the same text by the time they are saved, and the audio is
+    handled by its own endpoint rather than being carried in this body.
+    """
+
+    body: str
 
 
 class SettingsIn(BaseModel):
@@ -210,4 +221,60 @@ def serialize_notification(n: Notification) -> dict:
         "text": n.text,
         "time": _time_ago(n.created_at),
         "read": n.read,
+    }
+
+
+def serialize_internal_note(
+    n: InternalNote | None, *, recording_id: str, audio_supported: bool
+) -> dict:
+    """The internal discussion as the Voice Agent's own UI sees it.
+
+    `None` is a real answer -- most calls will never have a note -- and it
+    serialises as an empty one rather than a 404, so the panel renders the same
+    way whether or not anybody has written anything yet.
+
+    The storage key is deliberately absent. `audioAvailable` is a yes/no, for
+    the same reason the CRM's review schema reports `recording_available` and
+    never the key: a key on an API response is an invitation to fetch the
+    object directly, and the point of the playback route is that the bucket is
+    reached through this service's authorisation and nowhere else.
+
+    `audioSupported` is about the deployment, not the note: it says whether an
+    archive bucket is configured at all. Without one there is nowhere to put a
+    recording, and the UI should say so plainly instead of offering a Record
+    button that can only fail.
+    """
+    if n is None:
+        return {
+            "recordingId": recording_id,
+            "body": "",
+            "audioAvailable": False,
+            "takeCount": 0,
+            "updatedAt": None,
+            "audioSupported": audio_supported,
+            "crmSynced": False,
+            "crmPending": False,
+            "crmLocked": False,
+        }
+    return {
+        "recordingId": n.recording_id,
+        "body": n.body or "",
+        "audioAvailable": bool(n.audio_key),
+        "takeCount": n.take_count or 0,
+        "updatedAt": n.updated_at.isoformat() if n.updated_at else None,
+        "audioSupported": audio_supported,
+        # Where this note stands with the CRM. Three separate facts rather
+        # than one status string, because the screen says a different thing
+        # about each and a reader should not have to decode an enum:
+        #
+        #   crmSynced  the CRM has a copy
+        #   crmPending we owe it one and have not managed yet
+        #   crmLocked  a coordinator decided; it no longer accepts changes
+        #
+        # A note can be synced AND pending at once -- the CRM has an earlier
+        # version and a newer one is owed -- which is why these are not
+        # mutually exclusive.
+        "crmSynced": bool(n.crm_synced_at),
+        "crmPending": bool(n.crm_dirty) and not bool(n.crm_locked),
+        "crmLocked": bool(n.crm_locked),
     }

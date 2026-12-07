@@ -7,6 +7,7 @@ from sqlalchemy import (
     ARRAY,
     Boolean,
     DateTime,
+    ForeignKey,
     Index,
     Integer,
     String,
@@ -192,3 +193,108 @@ class AgentRun(Base):
     high_risk: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String, default="success")  # running|success|partial|failed
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)  # set when status="failed"
+
+
+class InternalNote(Base):
+    """Staff's own discussion about one call, typed or dictated.
+
+    Not the AI's work and not the caller's words: this is what Project West
+    staff said to each other about a call. It is deliberately a separate table
+    from `recordings` rather than more columns on it, for three reasons:
+
+      * `pipeline.backfill_audio` and `pipeline.reprocess_analysis` both select
+        over `Recording` looking for rows with something missing. A note column
+        on that table would sit in the path of two jobs that have nothing to do
+        with notes.
+      * `schemas.serialize_recording` is the shape the frontend is typed
+        against; leaving it untouched means the recordings list and detail
+        responses are byte-for-byte what they were.
+      * a note has its own lifecycle (edited repeatedly, re-recorded) that has
+        no bearing on the call record.
+
+    The `voice_` prefix is NOT cosmetic. This service shares one Postgres
+    database with the mail agent -- which is why `voice_notifications` and
+    `voice_agent_runs` are named as they are, the mail agent already owning
+    `agent_runs`. An unprefixed `internal_notes` would be a table sitting in a
+    database another service also builds into.
+    """
+
+    __tablename__ = "voice_internal_notes"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_id)
+    #: One note per call. Unique rather than indexed-and-hoped: two rows for one
+    #: recording would mean two sets of notes, and whichever was read first wins.
+    recording_id: Mapped[str] = mapped_column(
+        ForeignKey("recordings.id", ondelete="CASCADE"), unique=True, index=True
+    )
+
+    #: The written notes. The single text field the UI edits, whether the words
+    #: were typed or came back from a transcription -- which is the whole point
+    #: of the feature: a dictated note and a typed one are the same thing once
+    #: they are text.
+    body: Mapped[str] = mapped_column(Text, default="", server_default="")
+
+    #: Object key of the take currently attached, or NULL when there is none --
+    #: either nothing was ever recorded, or somebody removed it.
+    #:
+    #: Removing a recording clears THIS and nothing else. The object itself is
+    #: never deleted: this service has no delete capability against the bucket
+    #: at all (there is no `delete_object` call anywhere in it), and the bucket
+    #: is shared with the CRM's case documents, referral attachments and
+    #: submitted reports. Not having that power is a safety property worth
+    #: keeping, so "remove" means "forget", and a removal is recoverable.
+    audio_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    audio_content_type: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    #: Every earlier take's key, oldest first. Never cleared.
+    #:
+    #: Uploads overwrite silently, so a re-record that reused a key would
+    #: destroy the previous take's bytes. Each take therefore gets its own
+    #: name, and this is the ledger: `past_audio_keys` plus `audio_key` is
+    #: every object this feature has ever written for this call, so none of
+    #: them can become an orphan nobody can account for.
+    past_audio_keys: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+
+    #: How many takes have EVER been recorded here. Only ever increments --
+    #: never recomputed from the lists above, because removing a take must not
+    #: let the next one reuse a name a previous take already used.
+    take_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+    #: The `sub` of whoever last saved. A user id, never a name or an email.
+    updated_by: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    # ── telling the CRM ──────────────────────────────────────────────────
+    #
+    #: Whether what is on this row has reached the CRM yet.
+    #:
+    #: An explicit flag rather than comparing `updated_at` against a
+    #: last-synced timestamp, because recording a successful sync is itself an
+    #: UPDATE and would bump `updated_at` -- leaving the row permanently
+    #: "newer than its last sync" and pushing for ever. The flag is read, the
+    #: timestamps are not, so writing one cannot invalidate the other.
+    crm_dirty: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
+    #: When the CRM last accepted it. Null means it has never arrived there --
+    #: which is every row on a deployment with the integration off.
+    crm_synced_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    #: The CRM has told us a coordinator decided this contact, so it no longer
+    #: accepts changes to the note.
+    #:
+    #: Set from the CRM's own answer rather than guessed from anything here:
+    #: this service cannot see a review status, and inferring one would be a
+    #: second, wronger copy of the CRM's rule. Once set, pushing stops and the
+    #: screen says so -- a person editing a note that is no longer syncing
+    #: should be told, not left to assume.
+    crm_locked: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
