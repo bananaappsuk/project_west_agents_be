@@ -332,3 +332,98 @@ class TestItIsQuietAboutWhatIsNotOurs:
             )
         assert caught.value.status_code == 400
         assert not session.committed
+
+
+CASE_ID = "587be4f6-4f16-4109-ac89-9b867d8364e6"
+
+
+class TestTheConfirmedCase:
+    """What the screen links to once a coordinator has filed the call.
+
+    A *confirmation* is the one claim worth clicking through on: following a
+    suggestion would send a reader to a family's record on the strength of
+    arithmetic nobody has checked. So the id is stored only on an approval,
+    and only when the CRM sent one.
+    """
+
+    async def test_an_approval_records_the_case_and_its_id(self):
+        recording = a_recording()
+        recording.crm_case = None
+        session = FakeSession(recording)
+        await crm_callback(
+            body(case_ref="PW-2026-0075", case_id=CASE_ID),
+            x_callback_secret=SECRET,
+            session=session,
+        )
+        assert recording.crm_case["status"] == "confirmed"
+        assert recording.crm_case["case_ref"] == "PW-2026-0075"
+        assert recording.crm_case["case_id"] == CASE_ID
+
+    async def test_a_crm_that_sends_no_id_leaves_the_key_out(self):
+        """Not stored as None. The screen offers a link when the key is there,
+        so a null would be a link to nowhere."""
+        recording = a_recording()
+        recording.crm_case = None
+        session = FakeSession(recording)
+        await crm_callback(
+            body(case_ref="PW-2026-0075"), x_callback_secret=SECRET, session=session
+        )
+        assert recording.crm_case["case_ref"] == "PW-2026-0075"
+        assert "case_id" not in recording.crm_case
+
+    async def test_an_explicit_null_id_is_treated_as_absent(self):
+        """Which is what a referral sends: approved, but no case to point at."""
+        recording = a_recording()
+        recording.crm_case = None
+        session = FakeSession(recording)
+        await crm_callback(
+            body(case_ref="PW-2026-0075", case_id=None),
+            x_callback_secret=SECRET,
+            session=session,
+        )
+        assert "case_id" not in recording.crm_case
+
+    async def test_an_approval_with_no_case_leaves_a_suggestion_alone(self):
+        """A referral is approved and carries no case reference. The call may
+        still have had a suggestion against it, and discarding it here would
+        lose something nobody asked to lose."""
+        recording = a_recording()
+        suggestion = {"status": "suggested", "case_ref": "PW-2026-0075"}
+        recording.crm_case = suggestion
+        session = FakeSession(recording)
+        await crm_callback(
+            body(case_ref=None, case_id=None), x_callback_secret=SECRET, session=session
+        )
+        assert recording.crm_case == suggestion
+
+    async def test_a_confirmation_replaces_a_suggestion(self):
+        """The whole point: from here the screen says a coordinator decided
+        this, not that the CRM guessed it -- so no confidence or band survives
+        into the confirmed value."""
+        recording = a_recording()
+        recording.crm_case = {
+            "status": "suggested",
+            "case_ref": "PW-2026-0075",
+            "confidence": 90,
+            "band": "likely",
+        }
+        session = FakeSession(recording)
+        await crm_callback(
+            body(case_ref="PW-2026-0075", case_id=CASE_ID),
+            x_callback_secret=SECRET,
+            session=session,
+        )
+        assert recording.crm_case["status"] == "confirmed"
+        assert "confidence" not in recording.crm_case
+        assert "band" not in recording.crm_case
+
+    async def test_a_rejection_records_no_case_at_all(self):
+        recording = a_recording()
+        recording.crm_case = None
+        session = FakeSession(recording)
+        await crm_callback(
+            body(review_status="REJECTED", case_ref="PW-2026-0075", case_id=CASE_ID),
+            x_callback_secret=SECRET,
+            session=session,
+        )
+        assert recording.crm_case is None

@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import func, select
 
-from . import pipeline, source_config
+from . import internal_note_sync, pipeline, source_config
 from .config import settings
 from .db import SessionLocal
 from .models import AgentRun
@@ -34,6 +34,19 @@ def _interval_minutes(freq: str) -> int:
 
 
 async def _tick() -> None:
+    # Staff notes owed to the CRM go first, and deliberately BEFORE the source
+    # check below: a note still needs delivering on a deployment whose
+    # recording source is unconfigured or paused, and returning early there
+    # would strand it for as long as that lasted.
+    #
+    # Wrapped on its own so a sweep that fails cannot take the fetch with it.
+    # `sweep` already swallows per-row failures; this catches anything that
+    # escapes it, which would otherwise kill the job for good.
+    try:
+        await internal_note_sync.sweep()
+    except Exception:  # noqa: BLE001
+        log.exception("internal note sweep FAILED")
+
     # One check now, against deployment configuration, instead of three against a
     # database row. `configured` means credentials are actually present, so a
     # half-configured source cannot reach the fetch and fall through to BT Cloud's

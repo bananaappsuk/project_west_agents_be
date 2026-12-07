@@ -97,12 +97,21 @@ def _fetch_demo(count: int) -> list[dict]:
     out: list[dict] = []
     for _ in range(count):
         d = today - timedelta(days=random.randint(0, 3))
+        # A plausible working-hours instant rather than midnight, so demo data
+        # exercises the same path real calls take instead of silently looking
+        # like the bug this replaced.
+        started = datetime(
+            d.year, d.month, d.day,
+            random.randint(9, 16), random.randint(0, 59), random.randint(0, 59),
+            tzinfo=timezone.utc,
+        )
         out.append({
             "ext_id": f"btc-{uuid.uuid4().hex[:12]}",
             "caller": random.choice(_CALLERS),
             "phone": _rand_phone(),
             "agent": random.choice(_AGENTS),
             "date": d.isoformat(),
+            "started_at": started.isoformat(),
             "duration": _rand_duration(),
             "transcript": '"...' + random.choice(_SCENARIOS) + '"',
         })
@@ -179,6 +188,12 @@ def _to_meta(rec: dict) -> dict:
     phone = caller_party.get("phoneNumber") or ""
     agent = agent_party.get("name") or agent_party.get("extensionNumber") or agent_party.get("phoneNumber") or "Agent"
 
+    # `startTime` is a full ISO instant, e.g. 2026-11-16T11:00:14.733Z. `date`
+    # keeps only the day because that is what `Recording.call_date` has always
+    # held and what the voice UI renders verbatim -- changing its shape would
+    # change that display. `started_at` carries the whole instant alongside it,
+    # so the time of day is no longer thrown away here: it is what the CRM is
+    # given as `occurred_at`, which previously had to be guessed as midnight.
     start = rec.get("startTime") or ""
     call_date = start[:10] if len(start) >= 10 else date.today().isoformat()
     secs = int(rec.get("duration") or 0)
@@ -191,6 +206,10 @@ def _to_meta(rec: dict) -> dict:
         "phone": phone,
         "agent": agent,
         "date": call_date,
+        # Absent rather than invented when the source gave no time: a missing
+        # value falls back to the old midnight behaviour downstream, which is
+        # honest about being an approximation.
+        "started_at": start or None,
         "duration": duration,
         "content_uri": recording.get("contentUri"),
     }

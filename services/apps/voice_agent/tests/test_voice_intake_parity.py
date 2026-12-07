@@ -93,6 +93,11 @@ RECORDING_FIELDS = {
     "agent": "Reception",
     "duration": "4:12",
     "transcript": "SYNTHETIC TRANSCRIPT. No real call. Two children mentioned.",
+    # Not one of CALL_PAYLOAD_FIELDS, and deliberately so: the object key of
+    # the call's audio reaches `after_call_analysis` as its own argument and
+    # never enters the dict that goes to the model. Present here so the parity
+    # assertion covers it crossing rather than only its absence.
+    "audio_key": "voice/recordings/2026/11/SYNTH-0001.mp3",
 }
 
 
@@ -118,6 +123,10 @@ class _Recording:
         self.crm_status = "none"
         self.crm_reference = None
         self.activity_ref = None
+        # Read by the handler, not just written, so it has to exist: the
+        # suggestion is only stored over another suggestion, never over a
+        # coordinator's confirmed case.
+        self.crm_case = None
 
 
 class _Session:
@@ -223,7 +232,11 @@ async def test_the_workflow_sends_the_crm_exactly_what_the_pipeline_sends(crm, a
     """The parity assertion, at the request bodies themselves."""
     # 1. the existing pipeline's call, verbatim from pipeline._run
     pipeline_payload = {f: RECORDING_FIELDS[f] for f in CALL_PAYLOAD_FIELDS}
-    await crm_sync.after_call_analysis(pipeline_payload, dict(ANALYSIS))
+    await crm_sync.after_call_analysis(
+        pipeline_payload,
+        dict(ANALYSIS),
+        recording_key=RECORDING_FIELDS["audio_key"],
+    )
     from_pipeline = list(crm.calls)
     crm.calls.clear()
 

@@ -115,6 +115,55 @@ def test_digits_ignores_how_a_number_was_written(value, expected):
     assert _digits(value) == expected
 
 
+# ── the shape test, which runs before the other two ─────────────────────────
+#
+# From a real call. The caller spelled out their email address; the model had
+# it and, before `caller_email_stated` existed, nowhere honest to put it, so it
+# wrote "TAYO,45@hotmail.com" into the callback number. Both existing tests
+# passed it: its digits are "45", and "45" was said aloud. The screen then
+# showed an email address under the heading "Callback number".
+def test_an_email_address_is_not_a_callback_number():
+    said = "It's T-A-Y-O, the number's 45 at hotmail.com. Hotmail."
+    assert tidy("TAYO,45@hotmail.com", dialled="+447712341186", transcript=said) == ""
+
+
+def test_a_tidy_email_address_is_not_one_either():
+    """The same value without the stray comma. The "@" is what decides it, not
+    how mangled the rest happens to be."""
+    assert tidy("tayo45@hotmail.com", transcript="tayo45 at hotmail.com") == ""
+
+
+def test_a_value_with_no_digits_at_all_is_dropped():
+    """The quieter half of the same hole. `_digits("Tayo")` is empty, so the
+    old guard's `if stated:` was false and it skipped every check -- a name in
+    the callback-number field went through untouched."""
+    assert tidy("Tayo", dialled="+447712341186", transcript="My name is Tayo.") == ""
+
+
+@pytest.mark.parametrize("too_short", ["45", "900123", "12345678"])
+def test_too_few_digits_is_not_a_phone_number(too_short):
+    """Nine digits is the UK subscriber line. Anything shorter is a fragment --
+    a house number, an age, half a number -- and a fragment shown as a callback
+    number is worse than a blank."""
+    assert tidy(too_short, transcript=f"it is {too_short}, yes") == ""
+
+
+def test_nine_digits_is_enough_to_be_a_number():
+    """The boundary, kept rather than dropped: the rule is a floor, and a
+    genuine number given without its leading zero must survive it."""
+    assert tidy("7700900123", transcript="ring 7700900123") == "7700900123"
+
+
+def test_the_shape_test_does_not_cost_a_real_number():
+    """The guard that existed before this one still has to work. A number
+    spoken aloud, different from the line dialled, is still kept."""
+    assert (
+        tidy("07700 900123", dialled="+443707793917",
+             transcript="You can ring me back on 07700 900123 after three.")
+        == "07700 900123"
+    )
+
+
 # ── the rest of the identifiers ─────────────────────────────────────────────
 def test_the_other_identifiers_are_trimmed_and_de_duplicated():
     """Case-insensitive, first spelling kept: a caller saying a child's name
@@ -145,8 +194,89 @@ def test_the_mail_agent_is_not_asked_for_any_of_this():
     too -- a different agent, a different prompt, a different CRM endpoint."""
     identity = {
         "caller_name_stated", "date_of_birth", "contact_number_stated",
-        "mentioned_names", "mentioned_references",
+        "caller_email_stated", "mentioned_names", "mentioned_references",
     }
     assert identity & set(MailAnalysis.model_fields) == set()
     assert identity & set(CrmFields.model_fields) == set()
     assert identity <= set(CallAnalysis.model_fields)
+
+
+# ── the email guard ─────────────────────────────────────────────────────────
+#
+# Transcript snippets below are copied from real recordings. Callers spell an
+# address out rather than saying it, so the model has to assemble one, and
+# assembling is where it can invent. The guard keeps what the call bears out:
+# a valid shape, a domain the transcript confirms, and not a generic
+# organisational mailbox.
+def email(stated: str, transcript: str = "") -> str:
+    result = analysis(caller_email_stated=stated)
+    _tidy_identity(result, {"phone": "", "transcript": transcript})
+    return result.caller_email_stated
+
+
+@pytest.mark.parametrize(
+    "stated, transcript",
+    [
+        ("tayo45@hotmail.com",
+         "Again, I'll spell it. It's T-A-Y-O, the number's 45 at hotmail.com."),
+        ("kyletheron98@hotmail.com",
+         "It is kyletheron98 at hotmail.com, I believe. 98 at hotmail"),
+        ("x98@live.co.uk",
+         "T for Tango, I for India, F for Fox. 98 at live.co.uk. At live, okay."),
+        ("kaisha123n@hotmail.co.uk",
+         "And then hotmail.co.uk. So that's K-A-I-S-H-A-1-2-3. N, at hotmail.co.uk."),
+        ("sonas@gmail.com",
+         "check the email address. It's Oneela, S-O-N-A-S, at gmail.com."),
+    ],
+)
+def test_an_address_the_call_bears_out_is_kept(stated, transcript):
+    assert email(stated, transcript) == stated
+
+
+def test_a_spoken_dot_counts_as_a_dot():
+    """"gmail dot com" and "gmail.com" are the same domain said two ways."""
+    assert email("tomas@gmail.com", "B-U-C-A-S, T-O-M-A-S, at gmail dot com.") == (
+        "tomas@gmail.com"
+    )
+
+
+def test_a_domain_nobody_said_is_dropped():
+    """The whole point. A model that hears hotmail.com and writes hotmail.co.uk
+    has produced a deliverable address belonging to somebody else."""
+    assert email("tayo45@hotmail.co.uk", "the number's 45 at hotmail.com.") == ""
+
+
+def test_a_truncated_domain_is_not_confirmed_by_the_longer_one():
+    """"hotmail.co" is inside "hotmail.co.uk", so a plain substring test would
+    read the text that contradicts it as proof of it."""
+    assert email("kaisha123n@hotmail.co", "And then hotmail.co.uk. So that's K-A-I.") == ""
+
+
+def test_an_address_invented_whole_is_dropped():
+    assert email("someone@gmail.com", "no address was mentioned on this call") == ""
+
+
+def test_the_centres_own_mailbox_is_not_the_callers_address():
+    """Staff read it out -- "send it to info@..." -- and one address heard on a
+    call is not the same thing as the caller's."""
+    assert email("info@projectwest.co.uk", "info at projectwest.co.uk? Thanks.") == ""
+    assert email("referrals@projectwest.co.uk", "referrals at projectwest.co.uk") == ""
+
+
+@pytest.mark.parametrize("junk", ["not an email", "", "a@b", "@gmail.com", "x@"])
+def test_anything_not_shaped_like_an_address_is_dropped(junk):
+    assert email(junk, "at gmail.com and a@b and x@ were all said") == ""
+
+
+def test_it_is_lower_cased():
+    """Stored one way, so the CRM's email match is a comparison and not a
+    guess about capitalisation."""
+    assert email("Tayo45@Hotmail.Com", "T-A-Y-O 45 at hotmail.com") == (
+        "tayo45@hotmail.com"
+    )
+
+
+def test_a_call_with_no_transcript_confirms_nothing():
+    """Same answer the callback-number guard gives: without the words, an
+    address cannot be checked, so it is not kept."""
+    assert email("tayo45@hotmail.com") == ""

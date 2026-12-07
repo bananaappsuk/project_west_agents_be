@@ -47,8 +47,34 @@ _API = "https://api.openai.com/v1"
 ROLES = {"notice", "staff", "family"}
 
 
+#: Container -> the file extension the transcription API is given. The API picks
+#: its decoder from the FILE NAME it is sent, not from the content type, so a
+#: webm body named ".mp3" is rejected as corrupt rather than decoded.
+#:
+#: Matched as substrings against the content type, longest first, so
+#: "audio/x-m4a" finds "m4a" and "audio/mpeg" is not caught by a shorter entry.
+#:
+#: Only `webm`, `ogg`, `m4a` and `mp4` are new here, and none of them can reach
+#: this function from the existing call path: BT Cloud / RingCentral serves
+#: audio/mpeg, and `s3_client` falls back to audio/mpeg for anything it cannot
+#: read off the object. They exist for browser-recorded audio, which is webm on
+#: Chrome and Firefox and mp4 on Safari. `wav` and `mp3` keep the exact
+#: behaviour they had, which is what leaves live call transcription untouched.
+_EXT_BY_CONTAINER: tuple[tuple[str, str], ...] = (
+    ("webm", "webm"),
+    ("ogg", "ogg"),
+    ("m4a", "m4a"),
+    ("mp4", "mp4"),
+    ("wav", "wav"),
+)
+
+
 def _ext(content_type: str) -> str:
-    return "wav" if "wav" in (content_type or "") else "mp3"
+    ct = (content_type or "").lower()
+    for needle, ext in _EXT_BY_CONTAINER:
+        if needle in ct:
+            return ext
+    return "mp3"
 
 
 def _headers() -> dict[str, str]:

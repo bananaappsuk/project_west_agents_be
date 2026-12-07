@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import hmac
 
@@ -27,14 +27,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # is the only CRM submission path in this service (AC-5, E-2). agent_client
 # stays for POST /recordings/upload, which analyses an uploaded file and --
 # as it always has -- does not submit it to the CRM.
-from . import agent_client, archive, bt_client, pipeline, s3_client, source_config, transcribe
+from . import (
+    agent_client,
+    archive,
+    bt_client,
+    internal_note_sync,
+    pipeline,
+    s3_client,
+    source_config,
+    transcribe,
+)
 from .config import settings
 from .db import get_session
 from .deps import require
-from .models import AgentRun, Notification, Recording
+from .models import AgentRun, InternalNote, Notification, Recording
 from .schemas import (
+    InternalNoteIn,
     RelabelIn,
     ReplyDraftIn,
+    serialize_internal_note,
     serialize_notification,
     serialize_recording,
 )
@@ -467,6 +478,30 @@ async def crm_callback(
     r.crm_status = target
     if target == "sent":
         r.crm_reference = body.get("applied_reference") or r.crm_reference
+        # A person has decided. `case_ref` on the callback is the case they
+        # filed it against, if it became a case record at all -- a referral
+        # becomes a referral submission and carries none, which is why this is
+        # conditional rather than assumed.
+        #
+        # This replaces any suggestion that was there. That is the whole point:
+        # from here the screen says a coordinator confirmed this case, not that
+        # the CRM guessed it.
+        confirmed = (body.get("case_ref") or "").strip()
+        if confirmed:
+            case: dict[str, str] = {
+                "status": "confirmed",
+                "case_ref": confirmed,
+                "at": datetime.now(timezone.utc).isoformat(),
+            }
+            # The CRM's own id for that case, which is what its case page
+            # resolves -- the reference above is for a person to read, not for
+            # a URL. Stored only when the CRM sent one, so the key is absent
+            # rather than null on a callback from a CRM that predates it, and
+            # the screen offers a link only when it has somewhere to point.
+            case_id = str(body.get("case_id") or "").strip()
+            if case_id:
+                case["case_id"] = case_id
+            r.crm_case = case
 
     await session.commit()
     log.info("crm callback ext_id=%s -> %s", ext_id, r.crm_status)
@@ -692,6 +727,307 @@ async def reject_reply(rec_id: str, claims: dict = Depends(require(WRITE)), sess
 @router.post("/recordings/{rec_id}/reply/send")
 async def send_reply(rec_id: str, claims: dict = Depends(require(WRITE)), session: AsyncSession = Depends(get_session)):
     return await _set_reply_status(rec_id, "sent", session)
+
+
+# ---------- internal discussion (staff's own notes about a call) ----------
+#
+# What staff said to each other about a call, typed or dictated. Separate from
+# everything above it: `ai_reply` is the model's draft to the caller, the
+# transcript is the caller's own words, and this is neither.
+#
+# Three rules govern the audio, and they are the whole of why this is safe to
+# run against a bucket shared with the CRM's case documents:
+#
+#   1. nothing is ever deleted from the bucket. This service has no delete
+#      capability at all and this feature does not add one -- "remove" clears
+#      the pointer on the row, so the object survives and a mistake is
+#      recoverable;
+#   2. no key is ever reused. `put_object` overwrites silently, so every take
+#      gets its own name from a counter that only ever increments;
+#   3. a note is never named after the call's own id, which is the one name
+#      that would overwrite a real call recording (`archive.build_key` puts the
+#      id straight into the file name, deliberately, so the backfill can
+#      overwrite its own output).
+
+#: Ceiling on one take. Roughly forty minutes of Opus speech, and far below the
+#: transcription API's own 25 MB limit, so a note that is accepted here is a
+#: note that can actually be transcribed. Checked after reading the body
+#: because that is the only point at which the real size is known.
+INTERNAL_NOTE_AUDIO_MAX_BYTES = 25 * 1024 * 1024
+
+#: Containers a browser can produce. Chrome and Firefox record webm/opus,
+#: Safari mp4/aac. Checked by prefix because browsers append codec parameters
+#: ("audio/webm;codecs=opus"). An unknown type is refused rather than stored:
+#: the transcription step would reject it anyway, and storing something that
+#: can never be read back is worse than saying no.
+INTERNAL_NOTE_AUDIO_TYPES = (
+    "audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg",
+    "audio/wav", "audio/x-wav", "audio/wave", "audio/x-m4a", "audio/aac",
+)
+
+
+async def _note_for(session: AsyncSession, rec_id: str) -> InternalNote | None:
+    return await session.scalar(
+        select(InternalNote).where(InternalNote.recording_id == rec_id)
+    )
+
+
+async def _note_response(session: AsyncSession, rec_id: str) -> dict:
+    note = await _note_for(session, rec_id)
+    return serialize_internal_note(
+        note, recording_id=rec_id, audio_supported=archive.load().configured
+    )
+
+
+#: What it takes to WRITE an internal note.
+#:
+#: Deliberately `READ` and not `WRITE`, and this constant exists so that is a
+#: visible decision rather than a typo somebody fixes later.
+#:
+#: Writing a note about a call is not the same kind of act as renaming one,
+#: re-running its analysis or releasing a reply -- which is what
+#: `recordings.write` currently means, and why tying notes to it put them out
+#: of reach of every `Agents.User` account, i.e. all eight real Project West
+#: staff accounts. Somebody who may open a call may record what was said about
+#: it internally.
+#:
+#: This is the widest the rule will be. Narrowing it is a change to THIS LINE
+#: ONLY -- point it at a dedicated scope once one exists -- which is the whole
+#: reason it is a named constant used by all three mutating routes rather than
+#: `require(READ)` repeated three times.
+#:
+#: Nothing else moved: the read routes were already `READ`, and every other
+#: route in this service keeps the guard it had.
+INTERNAL_NOTE_WRITE = READ
+
+
+@router.get("/recordings/{rec_id}/internal-note")
+async def get_internal_note(
+    rec_id: str,
+    claims: dict = Depends(require(READ)),
+    session: AsyncSession = Depends(get_session),
+):
+    """The internal discussion for one call.
+
+    404s only when the RECORDING does not exist. A call with no note yet
+    answers with an empty one, because "nobody has written anything" is an
+    ordinary state and the panel should render identically either way.
+    """
+    await _get_recording(session, rec_id)
+    return await _note_response(session, rec_id)
+
+
+@router.put("/recordings/{rec_id}/internal-note")
+async def save_internal_note(
+    rec_id: str,
+    body: InternalNoteIn,
+    claims: dict = Depends(require(INTERNAL_NOTE_WRITE)),
+    session: AsyncSession = Depends(get_session),
+):
+    """Save the written notes. Creates the row on first save.
+
+    The text is stored as given, including empty -- clearing a note is a thing
+    somebody may legitimately want to do, and refusing it would leave them
+    editing around words they no longer want.
+    """
+    await _get_recording(session, rec_id)
+    note = await _note_for(session, rec_id)
+    if note is None:
+        note = InternalNote(recording_id=rec_id)
+        session.add(note)
+    note.body = body.body
+    note.updated_by = claims.get("sub") or None
+    # Owed to the CRM. Marked before the commit so the row is durable as
+    # "needs sending" even if the push below never happens -- the sweep is
+    # what guarantees delivery, not this request.
+    note.crm_dirty = True
+    await session.commit()
+
+    # Then try immediately, so the common case lands while the person is
+    # still looking at the screen. Never raises: a CRM that is down costs the
+    # delivery, not the save.
+    await internal_note_sync.push(rec_id)
+    return await _note_response(session, rec_id)
+
+
+@router.post("/recordings/{rec_id}/internal-note/audio")
+async def upload_internal_note_audio(
+    rec_id: str,
+    file: UploadFile = File(...),
+    claims: dict = Depends(require(INTERNAL_NOTE_WRITE)),
+    session: AsyncSession = Depends(get_session),
+):
+    """Store one dictated take and return its transcript.
+
+    The ORDER here is deliberate: the audio is stored first and transcribed
+    second, and the row is updated even when transcription fails. A recording
+    that was captured must not be lost because the transcription API had a bad
+    minute -- the words can be typed, re-transcribed or listened to, but only
+    if the audio survived.
+
+    The transcript is RETURNED, not saved. What goes into the note is the
+    caller's business: the UI appends it under a divider so nothing already
+    written can be overwritten, and the user edits and saves it themselves.
+    That also means a transcript somebody did not want is simply not saved,
+    rather than something they have to undo.
+    """
+    # Fetched once and reused below: `ext_id` is what the stored object is
+    # named after, and this also 404s an unknown recording before anything is
+    # read off the wire.
+    recording = await _get_recording(session, rec_id)
+
+    cfg = archive.load()
+    if not cfg.configured:
+        # Said plainly and up front. Without a bucket there is nowhere to put
+        # the audio, and failing here is better than accepting a recording and
+        # silently keeping only its text.
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            cfg.reason or "audio storage is not configured on this environment",
+        )
+
+    content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+    if content_type not in INTERNAL_NOTE_AUDIO_TYPES:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"unsupported audio type {content_type or '(none)'}",
+        )
+
+    audio = await file.read()
+    if not audio:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "that recording is empty")
+    if len(audio) > INTERNAL_NOTE_AUDIO_MAX_BYTES:
+        raise HTTPException(
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            "that recording is too long — record a shorter note",
+        )
+
+    note = await _note_for(session, rec_id)
+    if note is None:
+        note = InternalNote(recording_id=rec_id)
+        session.add(note)
+        await session.flush()
+
+    # The name. `take_count` only ever increments, so a take can never land on
+    # a name an earlier one used even after a removal -- which is what stops a
+    # re-record destroying the bytes of the take before it.
+    take = (note.take_count or 0) + 1
+    key = await run_in_threadpool(
+        archive.store_recording,
+        f"{recording.ext_id}-note-{take}",
+        audio,
+        content_type,
+    )
+    if not key:
+        # store_recording never raises; None means it did not keep the audio.
+        # Nothing has been written to the row, so a retry is clean.
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            "could not save the recording — see the service log",
+        )
+
+    # The previous take is retained, never overwritten and never deleted.
+    past = list(note.past_audio_keys or [])
+    if note.audio_key and note.audio_key != key:
+        past.append(note.audio_key)
+    note.past_audio_keys = past
+    note.audio_key = key
+    note.audio_content_type = content_type
+    note.take_count = take
+    note.updated_by = claims.get("sub") or None
+    # The attached take changed, so the CRM's copy is out of date even though
+    # the text has not moved. Pushed below, after the transcript attempt, so
+    # one request carries both if the person saves straight away.
+    note.crm_dirty = True
+    await session.commit()
+
+    transcript = ""
+    error: str | None = None
+    try:
+        transcript = await run_in_threadpool(transcribe.transcribe, audio, content_type)
+    except Exception as exc:  # noqa: BLE001 — the audio is already safe
+        # The type only. An upstream error body can quote the audio's content
+        # back at us, and this one is a staff conversation about a family.
+        log.warning(
+            "internal note transcription failed for %s: %s", rec_id, type(exc).__name__
+        )
+        error = "could not turn that recording into text — it is saved, try again"
+
+    # The new take reaches the CRM now, whether or not the transcript worked.
+    # The words may still be typed and saved afterwards, which pushes again --
+    # this is a replace, so a second push costs nothing.
+    await internal_note_sync.push(rec_id)
+
+    return {
+        "transcript": transcript,
+        # Distinguishes "we tried and failed" from "it transcribed to nothing",
+        # which the UI has to say differently: one invites a retry, the other
+        # means the microphone picked nothing up.
+        "error": error,
+        "note": await _note_response(session, rec_id),
+    }
+
+
+@router.delete("/recordings/{rec_id}/internal-note/audio")
+async def remove_internal_note_audio(
+    rec_id: str,
+    claims: dict = Depends(require(INTERNAL_NOTE_WRITE)),
+    session: AsyncSession = Depends(get_session),
+):
+    """Detach the recording from the note. The stored audio is KEPT.
+
+    Nothing in this service can delete from the bucket, and this route does not
+    change that. The key moves to `past_audio_keys`, so the object stays
+    accounted for and a removal made in error can be undone from the row.
+
+    The written notes are untouched: somebody removing a recording after it has
+    been transcribed almost always wants to keep the words.
+    """
+    await _get_recording(session, rec_id)
+    note = await _note_for(session, rec_id)
+    if note is not None and note.audio_key:
+        past = list(note.past_audio_keys or [])
+        past.append(note.audio_key)
+        note.past_audio_keys = past
+        note.audio_key = None
+        note.audio_content_type = None
+        note.updated_by = claims.get("sub") or None
+        # The CRM is holding a key that no longer applies. The removal travels
+        # as an absent key on the next push, so its player disappears too --
+        # otherwise the CRM would go on offering a recording this note no
+        # longer claims.
+        note.crm_dirty = True
+        await session.commit()
+        await internal_note_sync.push(rec_id)
+    return await _note_response(session, rec_id)
+
+
+@router.get("/recordings/{rec_id}/internal-note/audio")
+async def get_internal_note_audio(
+    rec_id: str,
+    claims: dict = Depends(require(READ)),
+    session: AsyncSession = Depends(get_session),
+):
+    """Play the attached take back.
+
+    Streamed through this route rather than handed out as a link, exactly as
+    GET /recordings/{id}/audio is: the bucket stays private and every read
+    passes this service's own authorisation.
+    """
+    await _get_recording(session, rec_id)
+    note = await _note_for(session, rec_id)
+    if note is None or not note.audio_key:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, "there is no recording on this note"
+        )
+    try:
+        audio, content_type = await run_in_threadpool(archive.fetch, note.audio_key)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("internal note audio fetch failed for %s: %s", rec_id, exc)
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, "could not load that recording"
+        ) from exc
+    return Response(content=audio, media_type=content_type)
 
 
 # ---------- dashboard stats ----------

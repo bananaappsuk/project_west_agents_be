@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from pydantic import BaseModel
 
-from .models import Notification, Recording
+from .models import InternalNote, Notification, Recording
 
 
 # ---- request bodies (match frontend camelCase) ----
@@ -17,6 +17,17 @@ class ReplyDraftIn(BaseModel):
 
 class RelabelIn(BaseModel):
     label: str
+
+
+class InternalNoteIn(BaseModel):
+    """The written internal discussion for one call.
+
+    One field, because that is genuinely all there is: a dictated note and a
+    typed one are the same text by the time they are saved, and the audio is
+    handled by its own endpoint rather than being carried in this body.
+    """
+
+    body: str
 
 
 class SettingsIn(BaseModel):
@@ -48,6 +59,7 @@ _EXTRACTED_KEYS = (
     "caller_name_stated",
     "date_of_birth",
     "contact_number_stated",
+    "caller_email_stated",
     "mentioned_names",
     "mentioned_references",
 )
@@ -78,6 +90,54 @@ def _extracted(r: Recording) -> dict:
     return out
 
 
+#: What is kept from a `crm_case` entry when it is served to the UI. A
+#: whitelist, like `_EXTRACTED_KEYS`: the CRM owns the shape of what it sends
+#: and a field it adds later must not start appearing on screen without anyone
+#: deciding that it should.
+_CRM_CASE_KEYS = (
+    "status",
+    "case_ref",
+    # The CRM's own id for the case, present only on a confirmation and only
+    # from a CRM that sends it. The screen uses it to link to the case; it is
+    # an opaque identifier and says nothing about anybody, so it is as safe to
+    # expose as the reference beside it.
+    "case_id",
+    "family_name",
+    "confidence",
+    "band",
+    "reasons",
+    "alternatives",
+    "at",
+)
+
+#: The only two things `crm_case.status` may say. Anything else is dropped
+#: whole. The distinction between a machine's guess and a person's decision is
+#: the entire point of the column, and a third value appearing from a CRM
+#: change must not be rendered as either one.
+_CRM_CASE_STATUSES = ("suggested", "confirmed")
+
+
+def _crm_case(r: Recording) -> dict:
+    """What the CRM says about this call's case, safe to show.
+
+    `{}` for a call the CRM has said nothing about, one that predates this, and
+    one whose column holds something unexpected -- all three mean "nothing to
+    show". Never raises: a malformed value costs the panel, not the page.
+
+    A value with no recognised `status` is dropped entirely rather than shown
+    without one, because a reader that cannot tell a suggestion from a
+    confirmation is exactly the failure this guards against.
+    """
+    raw = getattr(r, "crm_case", None)
+    if not isinstance(raw, dict):
+        return {}
+    if raw.get("status") not in _CRM_CASE_STATUSES:
+        return {}
+    if not str(raw.get("case_ref") or "").strip():
+        return {}
+    return {k: raw[k] for k in _CRM_CASE_KEYS if raw.get(k) not in (None, "", [])}
+
+
 def serialize_recording(r: Recording) -> dict:
     return {
         "id": r.id,
@@ -106,10 +166,28 @@ def serialize_recording(r: Recording) -> dict:
         "intent": r.intent,
         "crmStatus": r.crm_status,
         "crmReference": r.crm_reference,
+        # The CRM's reference for this call's place in the review queue, set
+        # when it is submitted and never changed afterwards.
+        #
+        # Distinct from `crmReference`, which follows the outcome: it holds
+        # this same value while the call is waiting, and is replaced by the
+        # case or referral reference once a coordinator decides. So after a
+        # decision there was no longer anywhere on screen that said which
+        # queue item the call had been -- which is the reference somebody
+        # needs to quote when asking the CRM about it.
+        #
+        # Null for a call that never reached the CRM, which is every call on a
+        # deployment with the integration off.
+        "activityRef": r.activity_ref,
         # What the caller said about who they were, as the AI heard it. Absent
         # (not {}) when nothing was identified or the call predates extraction,
         # so the UI can show the panel only when there is something in it.
         **({"extracted": extracted} if (extracted := _extracted(r)) else {}),
+        # Which case the CRM thinks (status "suggested") or a coordinator has
+        # confirmed (status "confirmed") this call belongs to. Absent when the
+        # CRM has offered neither, so the UI shows the panel only when there is
+        # something in it -- same rule as `extracted` above.
+        **({"crmCase": crm_case} if (crm_case := _crm_case(r)) else {}),
         # An archived copy makes a recording playable whatever its source was,
         # so it is checked first; the rest is the pre-archive rule, which still
         # governs every row with no stored copy.
@@ -143,4 +221,60 @@ def serialize_notification(n: Notification) -> dict:
         "text": n.text,
         "time": _time_ago(n.created_at),
         "read": n.read,
+    }
+
+
+def serialize_internal_note(
+    n: InternalNote | None, *, recording_id: str, audio_supported: bool
+) -> dict:
+    """The internal discussion as the Voice Agent's own UI sees it.
+
+    `None` is a real answer -- most calls will never have a note -- and it
+    serialises as an empty one rather than a 404, so the panel renders the same
+    way whether or not anybody has written anything yet.
+
+    The storage key is deliberately absent. `audioAvailable` is a yes/no, for
+    the same reason the CRM's review schema reports `recording_available` and
+    never the key: a key on an API response is an invitation to fetch the
+    object directly, and the point of the playback route is that the bucket is
+    reached through this service's authorisation and nowhere else.
+
+    `audioSupported` is about the deployment, not the note: it says whether an
+    archive bucket is configured at all. Without one there is nowhere to put a
+    recording, and the UI should say so plainly instead of offering a Record
+    button that can only fail.
+    """
+    if n is None:
+        return {
+            "recordingId": recording_id,
+            "body": "",
+            "audioAvailable": False,
+            "takeCount": 0,
+            "updatedAt": None,
+            "audioSupported": audio_supported,
+            "crmSynced": False,
+            "crmPending": False,
+            "crmLocked": False,
+        }
+    return {
+        "recordingId": n.recording_id,
+        "body": n.body or "",
+        "audioAvailable": bool(n.audio_key),
+        "takeCount": n.take_count or 0,
+        "updatedAt": n.updated_at.isoformat() if n.updated_at else None,
+        "audioSupported": audio_supported,
+        # Where this note stands with the CRM. Three separate facts rather
+        # than one status string, because the screen says a different thing
+        # about each and a reader should not have to decode an enum:
+        #
+        #   crmSynced  the CRM has a copy
+        #   crmPending we owe it one and have not managed yet
+        #   crmLocked  a coordinator decided; it no longer accepts changes
+        #
+        # A note can be synced AND pending at once -- the CRM has an earlier
+        # version and a newer one is owed -- which is why these are not
+        # mutually exclusive.
+        "crmSynced": bool(n.crm_synced_at),
+        "crmPending": bool(n.crm_dirty) and not bool(n.crm_locked),
+        "crmLocked": bool(n.crm_locked),
     }

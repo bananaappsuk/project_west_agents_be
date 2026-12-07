@@ -68,6 +68,31 @@ def release_analyzing(rec_id: str) -> None:
 _STUCK_PENDING_AFTER = timedelta(minutes=10)
 
 
+def _parse_started_at(value: object) -> datetime | None:
+    """The source's call start time as an instant, or None if it gave none.
+
+    Never raises. The value comes from an external API and a recording must not
+    fail to be stored because its timestamp was an unexpected shape -- losing
+    the time of day is a far smaller fault than losing the call. None is a
+    meaningful answer here: readers fall back to treating the call as midnight,
+    which is what every row did before this field existed.
+
+    RingCentral sends a trailing "Z", which `fromisoformat` accepts from 3.11.
+    Anything that arrives naive is read as UTC, matching the source.
+    """
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        log.warning("unparseable call start time, storing none: %r", text[:40])
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 def is_running() -> bool:
     return _running
 
@@ -507,6 +532,10 @@ async def _run(count: int, sweep: bool, run_id: str) -> list[str]:
             row = Recording(
                 ext_id=m["ext_id"], source_type=source_type, caller=m["caller"], phone=m["phone"],
                 agent=m["agent"], call_date=m["date"], duration=m["duration"],
+                # The time of day, where the source gave one. None leaves
+                # readers on the old midnight approximation rather than
+                # inventing an hour.
+                call_started_at=_parse_started_at(m.get("started_at")),
                 transcript=m["transcript"], content_uri=m.get("content_uri"),
                 # Set by the archive hook in step 3.5; absent when archiving is
                 # off or the upload failed, which playback handles by falling

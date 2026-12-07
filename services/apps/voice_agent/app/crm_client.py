@@ -58,3 +58,32 @@ async def submit_activity(payload: dict) -> dict:
         resp = await client.post(f"{settings.crm_base_url}/intake/activity", json=payload, headers=_headers())
         resp.raise_for_status()
         return resp.json()
+
+
+async def put_internal_note(payload: dict) -> dict:
+    """PUT /intake/activity/internal-note — what staff said about a call.
+
+    A replace, not an append: this sends the note's whole current state, so a
+    retry writes the same thing and costs nothing. That matters, because the
+    scheduler re-sends whatever did not get through.
+
+    The only PUT on this client. The other four endpoints create something;
+    this one overwrites a field on a review item that already exists, and the
+    method says so.
+
+    Returns `{activity_ref, accepted, review_status, message}`. `accepted` is
+    false when a coordinator has already decided the contact -- which is not
+    an error and not worth retrying: the CRM deliberately keeps the version
+    that decision was made against, and this service stops pushing.
+
+    The reference travels in the BODY rather than the path because a BT Cloud
+    recording id can contain characters that would end a URL segment.
+    """
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.put(
+            f"{settings.crm_base_url}/intake/activity/internal-note",
+            json=payload,
+            headers=_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
