@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .models import normalize_direction
 from .transcribe import transcribe_detailed
 
 log = logging.getLogger("voice_agent.bt_client")
@@ -212,6 +213,10 @@ def _to_meta(rec: dict) -> dict:
         "started_at": start or None,
         "duration": duration,
         "content_uri": recording.get("contentUri"),
+        # Kept so staff can see Incoming / Outgoing. It was already read above
+        # to pick the caller; it is now stored too. None when RingCentral sent
+        # nothing recognisable -- never guessed.
+        "direction": normalize_direction(direction),
     }
 
 
