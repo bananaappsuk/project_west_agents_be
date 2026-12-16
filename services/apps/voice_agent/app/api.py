@@ -35,12 +35,13 @@ from . import (
     internal_note_sync,
     pipeline,
     s3_client,
+    safeguarding,
     source_config,
     transcribe,
 )
 from .config import settings
 from .db import get_session
-from .deps import require
+from .deps import require, safeguarding_clearance
 from .models import AgentRun, InternalNote, Notification, Recording, normalize_direction
 from .schemas import (
     InternalNoteIn,
@@ -63,8 +64,33 @@ WRITE = f"{settings.app_key}:recordings.write"
 _FREQ_MINUTES = {"hourly": 60, "every6h": 360, "daily": 1440}
 
 
-async def _get_recording(session: AsyncSession, rec_id: str) -> Recording:
-    r = await session.scalar(select(Recording).where(Recording.id == rec_id))
+async def _get_recording(
+    session: AsyncSession, rec_id: str, *, cleared: bool
+) -> Recording:
+    """Fetch one recording, excluding safeguarding-restricted rows unless the
+    caller holds clearance.
+
+    The restriction is part of the query rather than a check on the result, so
+    a restricted row comes back as "not found" -- the same 404 a non-existent
+    id produces, deliberately. A 403 would confirm that the recording exists
+    and that somebody else may read it, and for a safeguarding disclosure that
+    inference is itself the leak. Absent, not redacted; the Mail Agent's
+    `_get_email` says the same thing about the same decision.
+
+    `cleared` is keyword-only and has no default on purpose. Every route that
+    reaches a recording by id goes through here, and a missing argument must be
+    a TypeError the suite catches, not a silently unguarded endpoint -- which
+    is precisely how the restriction came to be absent from these routes in the
+    first place.
+
+    It guards writes as well as reads. Someone who may not see a restricted
+    call must not relabel it, retry its analysis, draft a reply to it or attach
+    a note to it either.
+    """
+    stmt = select(Recording).where(Recording.id == rec_id)
+    if not cleared:
+        stmt = stmt.where(Recording.route != safeguarding.RESTRICTED_ROUTE)
+    r = await session.scalar(stmt)
     if not r:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "recording not found")
     return r
@@ -75,9 +101,18 @@ async def _get_recording(session: AsyncSession, rec_id: str) -> Recording:
 async def list_recordings(
     status_filter: str = Query("all", alias="status"),
     claims: dict = Depends(require(READ)),
+    cleared: bool = Depends(safeguarding_clearance),
     session: AsyncSession = Depends(get_session),
 ):
     q = select(Recording).order_by(Recording.call_date.desc())
+    # Restricted calls are absent from the list for a reader without
+    # clearance, not present-and-redacted: a row that said only "restricted"
+    # would still disclose that a safeguarding matter exists for a family, and
+    # the count alone is disclosive. The Alerts route is the one deliberate
+    # exception -- it raises a detail-free pointer so the matter is not
+    # invisible to the people who must escalate it.
+    if not cleared:
+        q = q.where(Recording.route != safeguarding.RESTRICTED_ROUTE)
     if status_filter in ("new", "old"):
         q = q.where(Recording.status == status_filter)
     rows = await session.scalars(q)
@@ -578,6 +613,7 @@ async def crm_callback(
 async def get_recording_by_ext(
     ext_id: str,
     claims: dict = Depends(require(READ)),
+    cleared: bool = Depends(safeguarding_clearance),
     session: AsyncSession = Depends(get_session),
 ):
     """Find a call by the id its source gave it, rather than ours.
@@ -593,24 +629,33 @@ async def get_recording_by_ext(
     `:path` because a BT Cloud ext_id can contain characters that would
     otherwise end the segment.
     """
-    r = await session.scalar(select(Recording).where(Recording.ext_id == ext_id))
+    stmt = select(Recording).where(Recording.ext_id == ext_id)
+    if not cleared:
+        # The same rule as `_get_recording`, restated because this route looks a
+        # recording up by a different column and so cannot route through it.
+        stmt = stmt.where(Recording.route != safeguarding.RESTRICTED_ROUTE)
+    r = await session.scalar(stmt)
     if not r:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "recording not found")
     return serialize_recording(r)
 
 
 @router.get("/recordings/{rec_id}")
-async def get_recording(rec_id: str, claims: dict = Depends(require(READ)), session: AsyncSession = Depends(get_session)):
-    return serialize_recording(await _get_recording(session, rec_id))
+async def get_recording(rec_id: str, claims: dict = Depends(require(READ)), cleared: bool = Depends(safeguarding_clearance), session: AsyncSession = Depends(get_session)):
+    return serialize_recording(await _get_recording(session, rec_id, cleared=cleared))
 
 
 @router.patch("/recordings/{rec_id}/label")
 async def relabel_recording(
-    rec_id: str, body: RelabelIn, claims: dict = Depends(require(WRITE)), session: AsyncSession = Depends(get_session)
+    rec_id: str,
+    body: RelabelIn,
+    claims: dict = Depends(require(WRITE)),
+    cleared: bool = Depends(safeguarding_clearance),
+    session: AsyncSession = Depends(get_session),
 ):
     """Rename a recording's display name — purely cosmetic (doesn't touch `caller`,
     which for a real call is the actual caller ID, not something to relabel)."""
-    r = await _get_recording(session, rec_id)
+    r = await _get_recording(session, rec_id, cleared=cleared)
     trimmed = body.label.strip()
     r.label = trimmed or None
     await session.commit()
@@ -669,14 +714,14 @@ async def _fetch_recording_audio(r: Recording) -> tuple[bytes, str]:
 
 
 @router.get("/recordings/{rec_id}/audio")
-async def get_recording_audio(rec_id: str, claims: dict = Depends(require(READ)), session: AsyncSession = Depends(get_session)):
-    r = await _get_recording(session, rec_id)
+async def get_recording_audio(rec_id: str, claims: dict = Depends(require(READ)), cleared: bool = Depends(safeguarding_clearance), session: AsyncSession = Depends(get_session)):
+    r = await _get_recording(session, rec_id, cleared=cleared)
     audio, content_type = await _fetch_recording_audio(r)
     return Response(content=audio, media_type=content_type)
 
 
 @router.post("/recordings/{rec_id}/retry-analysis")
-async def retry_analysis(rec_id: str, claims: dict = Depends(require(WRITE)), session: AsyncSession = Depends(get_session)):
+async def retry_analysis(rec_id: str, claims: dict = Depends(require(WRITE)), cleared: bool = Depends(safeguarding_clearance), session: AsyncSession = Depends(get_session)):
     """(Re-)transcribes (if the transcript never came through) and (re-)analyzes
     exactly this one recording — the per-call "Generate summary" action, for a
     call whose transcript and/or summary is missing (source unreachable at sync
@@ -692,7 +737,7 @@ async def retry_analysis(rec_id: str, claims: dict = Depends(require(WRITE)), se
         # retry that visibly succeeds get silently overwritten back to "failed".
         raise HTTPException(status.HTTP_409_CONFLICT, "this recording is already being analyzed")
     try:
-        r = await _get_recording(session, rec_id)
+        r = await _get_recording(session, rec_id, cleared=cleared)
         transcript = r.transcript
         if not transcript or transcript == "(no transcript available)":
             audio, content_type = await _fetch_recording_audio(r)
@@ -765,34 +810,36 @@ async def retry_analysis(rec_id: str, claims: dict = Depends(require(WRITE)), se
 
 # ---------- human-in-the-loop reply ----------
 @router.post("/recordings/{rec_id}/reply/draft")
-async def save_reply_draft(rec_id: str, body: ReplyDraftIn, claims: dict = Depends(require(WRITE)), session: AsyncSession = Depends(get_session)):
-    r = await _get_recording(session, rec_id)
+async def save_reply_draft(rec_id: str, body: ReplyDraftIn, claims: dict = Depends(require(WRITE)), cleared: bool = Depends(safeguarding_clearance), session: AsyncSession = Depends(get_session)):
+    r = await _get_recording(session, rec_id, cleared=cleared)
     r.ai_reply = body.body
     r.reply_status = "edited"
     await session.commit()
     return serialize_recording(r)
 
 
-async def _set_reply_status(rec_id: str, new_status: str, session: AsyncSession) -> dict:
-    r = await _get_recording(session, rec_id)
+async def _set_reply_status(
+    rec_id: str, new_status: str, session: AsyncSession, *, cleared: bool
+) -> dict:
+    r = await _get_recording(session, rec_id, cleared=cleared)
     r.reply_status = new_status
     await session.commit()
     return serialize_recording(r)
 
 
 @router.post("/recordings/{rec_id}/reply/approve")
-async def approve_reply(rec_id: str, claims: dict = Depends(require(WRITE)), session: AsyncSession = Depends(get_session)):
-    return await _set_reply_status(rec_id, "approved", session)
+async def approve_reply(rec_id: str, claims: dict = Depends(require(WRITE)), cleared: bool = Depends(safeguarding_clearance), session: AsyncSession = Depends(get_session)):
+    return await _set_reply_status(rec_id, "approved", session, cleared=cleared)
 
 
 @router.post("/recordings/{rec_id}/reply/reject")
-async def reject_reply(rec_id: str, claims: dict = Depends(require(WRITE)), session: AsyncSession = Depends(get_session)):
-    return await _set_reply_status(rec_id, "rejected", session)
+async def reject_reply(rec_id: str, claims: dict = Depends(require(WRITE)), cleared: bool = Depends(safeguarding_clearance), session: AsyncSession = Depends(get_session)):
+    return await _set_reply_status(rec_id, "rejected", session, cleared=cleared)
 
 
 @router.post("/recordings/{rec_id}/reply/send")
-async def send_reply(rec_id: str, claims: dict = Depends(require(WRITE)), session: AsyncSession = Depends(get_session)):
-    return await _set_reply_status(rec_id, "sent", session)
+async def send_reply(rec_id: str, claims: dict = Depends(require(WRITE)), cleared: bool = Depends(safeguarding_clearance), session: AsyncSession = Depends(get_session)):
+    return await _set_reply_status(rec_id, "sent", session, cleared=cleared)
 
 
 # ---------- internal discussion (staff's own notes about a call) ----------
@@ -871,6 +918,7 @@ INTERNAL_NOTE_WRITE = READ
 async def get_internal_note(
     rec_id: str,
     claims: dict = Depends(require(READ)),
+    cleared: bool = Depends(safeguarding_clearance),
     session: AsyncSession = Depends(get_session),
 ):
     """The internal discussion for one call.
@@ -879,7 +927,7 @@ async def get_internal_note(
     answers with an empty one, because "nobody has written anything" is an
     ordinary state and the panel should render identically either way.
     """
-    await _get_recording(session, rec_id)
+    await _get_recording(session, rec_id, cleared=cleared)
     return await _note_response(session, rec_id)
 
 
@@ -888,6 +936,7 @@ async def save_internal_note(
     rec_id: str,
     body: InternalNoteIn,
     claims: dict = Depends(require(INTERNAL_NOTE_WRITE)),
+    cleared: bool = Depends(safeguarding_clearance),
     session: AsyncSession = Depends(get_session),
 ):
     """Save the written notes. Creates the row on first save.
@@ -896,7 +945,7 @@ async def save_internal_note(
     somebody may legitimately want to do, and refusing it would leave them
     editing around words they no longer want.
     """
-    await _get_recording(session, rec_id)
+    await _get_recording(session, rec_id, cleared=cleared)
     note = await _note_for(session, rec_id)
     if note is None:
         note = InternalNote(recording_id=rec_id)
@@ -921,6 +970,7 @@ async def upload_internal_note_audio(
     rec_id: str,
     file: UploadFile = File(...),
     claims: dict = Depends(require(INTERNAL_NOTE_WRITE)),
+    cleared: bool = Depends(safeguarding_clearance),
     session: AsyncSession = Depends(get_session),
 ):
     """Store one dictated take and return its transcript.
@@ -940,7 +990,7 @@ async def upload_internal_note_audio(
     # Fetched once and reused below: `ext_id` is what the stored object is
     # named after, and this also 404s an unknown recording before anything is
     # read off the wire.
-    recording = await _get_recording(session, rec_id)
+    recording = await _get_recording(session, rec_id, cleared=cleared)
 
     cfg = archive.load()
     if not cfg.configured:
@@ -1038,6 +1088,7 @@ async def upload_internal_note_audio(
 async def remove_internal_note_audio(
     rec_id: str,
     claims: dict = Depends(require(INTERNAL_NOTE_WRITE)),
+    cleared: bool = Depends(safeguarding_clearance),
     session: AsyncSession = Depends(get_session),
 ):
     """Detach the recording from the note. The stored audio is KEPT.
@@ -1049,7 +1100,7 @@ async def remove_internal_note_audio(
     The written notes are untouched: somebody removing a recording after it has
     been transcribed almost always wants to keep the words.
     """
-    await _get_recording(session, rec_id)
+    await _get_recording(session, rec_id, cleared=cleared)
     note = await _note_for(session, rec_id)
     if note is not None and note.audio_key:
         past = list(note.past_audio_keys or [])
@@ -1072,6 +1123,7 @@ async def remove_internal_note_audio(
 async def get_internal_note_audio(
     rec_id: str,
     claims: dict = Depends(require(READ)),
+    cleared: bool = Depends(safeguarding_clearance),
     session: AsyncSession = Depends(get_session),
 ):
     """Play the attached take back.
@@ -1080,7 +1132,7 @@ async def get_internal_note_audio(
     GET /recordings/{id}/audio is: the bucket stays private and every read
     passes this service's own authorisation.
     """
-    await _get_recording(session, rec_id)
+    await _get_recording(session, rec_id, cleared=cleared)
     note = await _note_for(session, rec_id)
     if note is None or not note.audio_key:
         raise HTTPException(
