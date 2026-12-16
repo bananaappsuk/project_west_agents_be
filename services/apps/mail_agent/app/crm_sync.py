@@ -29,6 +29,148 @@ log = logging.getLogger("mail_agent.crm_sync")
 # already-handled REFERRAL.
 _COMMUNICATION_INTENTS = {"CASE_COMMUNICATION", "RESCHEDULE", "CANCEL"}
 
+#: `CommunicationCreate.summary` is `min_length=1` on the CRM's strict schema,
+#: which is validated when a coordinator approves. An email whose analysis
+#: produced no summary would otherwise be unapprovable, and the reviewer would
+#: be the one to find out.
+_NO_SUMMARY = "(no summary)"
+
+#: What the Mail Agent read about who wrote in, forwarded so the CRM can match
+#: the sender to a case. Sent as TOP-LEVEL keys, never inside `source_payload`:
+#: the review screen hides `source_payload` from reviewers, so a date of birth
+#: buried in it would be stored and never seen.
+#:
+#: Identical to the voice agent's tuple of the same name, and that is a
+#: requirement rather than a coincidence -- the CRM matches on these exact key
+#: names, so a name chosen to read better for email would be carried all the way
+#: there and silently ignored. `agent_factory.llm.WriterIdentity` says the same
+#: thing from the other end.
+_IDENTITY_FIELDS = (
+    "caller_name_stated",
+    "date_of_birth",
+    "contact_number_stated",
+    "caller_email_stated",
+    "mentioned_names",
+    "mentioned_references",
+)
+
+#: How many candidate cases are kept from an ack. The CRM already caps its own
+#: list; this is a second bound so a CRM that changed its mind cannot make this
+#: agent store an unbounded list on every email.
+_MAX_SUGGESTIONS = 5
+
+#: The keys kept from each candidate. A whitelist: the CRM is a separate system
+#: and a field it adds later must not start being stored here without anyone
+#: deciding that it should.
+#:
+#: `case_id` is deliberately not kept. It is the CRM's internal row id, it is not
+#: meaningful on a mere suggestion, and the reference is what a person reads.
+_SUGGESTION_KEYS = (
+    "case_ref",
+    "family_name",
+    "primary_contact_name",
+    "status",
+    "confidence",
+    "band",
+    "reasons",
+)
+
+
+def identity_of(analysis: dict) -> dict:
+    """The identifiers read off the email, with the empty ones left out.
+
+    Public, and the single definition of "what the AI read about who wrote in":
+    every branch below sends it to the CRM. One function, so what a coordinator
+    reviews and what the Mail Agent's own screen shows can never drift apart.
+
+    Empty fields are omitted rather than sent as "" or []: a reviewer should see
+    the two or three fields that have something in them, not six rows of blanks
+    among which the one real value is lost. An absent key and an empty one mean
+    the same thing to the CRM, which stores the payload as JSON.
+
+    Lists are copied and coerced to strings so a stray non-string from an
+    upstream change cannot make the whole submission unserialisable -- this
+    builds an HTTP body, and the submission is worth more than the field.
+    """
+    out: dict = {}
+    for field in _IDENTITY_FIELDS:
+        value = analysis.get(field)
+        if isinstance(value, (list, tuple)):
+            # `v is not None` before str(): str(None) is "None", which is truthy,
+            # and would put the word None in front of a coordinator as though a
+            # sender had written it.
+            items = [
+                str(v).strip() for v in value if v is not None and str(v).strip()
+            ]
+            if items:
+                out[field] = items
+        elif isinstance(value, str) and value.strip():
+            out[field] = value.strip()
+    return out
+
+
+def _suggestions_of(ack: dict) -> list[dict]:
+    """The CRM's case suggestions from a submission ack, made safe to store.
+
+    Defensive about every level, because this is a different system's HTTP
+    response and the agent must not fail an email over the shape of an advisory
+    field: a non-list, a list of non-dicts, a missing key and an absent field
+    all come back as [].
+    """
+    raw = ack.get("match_suggestions")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for item in raw[:_MAX_SUGGESTIONS]:
+        if not isinstance(item, dict) or not item.get("case_ref"):
+            continue
+        kept = {k: item[k] for k in _SUGGESTION_KEYS if item.get(k) not in (None, "", [])}
+        if kept.get("case_ref"):
+            out.append(kept)
+    return out
+
+
+def suggested_case(suggestions: list[dict]) -> dict | None:
+    """The CRM's best guess at this email's case, in the shape the row stores.
+
+    The single definition of what a *suggested* `crm_case` looks like, so the
+    screen that reads it and the code that writes it cannot drift.
+
+    None when there is nothing to suggest, so an absent opinion and a weak one
+    stay different things: the column being NULL means the CRM said nothing, not
+    that it looked and shrugged.
+
+    `status` is set here and nowhere else on this path, and it is always
+    "suggested". A confirmation is written only by `api.crm_callback`, from a
+    callback carrying a coordinator's decision, and nothing in this module can
+    produce one.
+    """
+    if not suggestions:
+        return None
+    best, *rest = suggestions
+    out = {
+        "status": "suggested",
+        "case_ref": best.get("case_ref"),
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+    for key in ("family_name", "confidence", "band", "reasons"):
+        if best.get(key) not in (None, "", []):
+            out[key] = best[key]
+    # The runners-up, deliberately kept. A coordinator reading "87% -- Okafor"
+    # with no idea that "Okafor-Smith" scored 81 is being shown a decision where
+    # there was a close call.
+    if rest:
+        out["alternatives"] = [
+            {
+                k: c[k]
+                for k in ("case_ref", "family_name", "confidence", "band")
+                if c.get(k) not in (None, "", [])
+            }
+            for c in rest
+        ]
+    return out
+
+
 # The CRM's actual enums (pw-crm-be app/core/enums.py: ReferralSource, ServiceType).
 # The LLM is prompted to only pick from these, but a bad/edited value would 422 the
 # whole referral if sent through unvalidated — better to drop it and let the CRM's
@@ -208,9 +350,26 @@ async def _log_activity(*, occurred_at: str, summary: str, outcome: str,
 async def after_email_analysis(
     email_payload: dict, analysis: dict, attachments: list[dict] | None = None
 ) -> tuple[str, str | None, str | None]:
-    """Returns (crm_status, crm_reference, activity_ref). crm_status is
+    """Returns (crm_status, crm_reference, activity_ref, match_suggestions).
+    crm_status is
     "none" | "pending_approval" | "sent" | "rejected" | "skipped" | "failed" —
-    the referral/communication outcome. "pending_approval" is the usual result
+    the referral/communication outcome.
+
+    `match_suggestions` is the CRM's answer to "which case was this probably
+    about": candidate cases, best first, each with a confidence out of 100 and
+    the reasons behind it. Empty whenever the CRM did not offer one, including
+    every CRM old enough not to know the field — it rides back on the submission
+    ack, so an older CRM simply omits it and this reads `[]`.
+
+    It is a *suggestion*. Nothing has been linked and no case has been confirmed;
+    the confirmation, if a coordinator makes one, arrives later on the existing
+    callback. Anything storing or displaying this has to keep the two apart —
+    see `models.Email.crm_case`.
+
+    "skipped" is no longer produced for a missing case reference. Every analysed
+    email is now submitted: a referral, a change request, or a communication. It
+    remains in the status list because rows written before this change still
+    carry it, and because `api.retry_summary` can still read one. "pending_approval" is the usual result
     now: the CRM holds the ask until a coordinator approves it, and tells us
     the outcome on the callback (see api.py).
     activity_ref is the separate POST /intake/activity reference, set whenever
@@ -224,7 +383,7 @@ async def after_email_analysis(
     DB transaction/session (see pipeline.py's analyze_and_persist), never holding
     a pooled connection for however long the CRM API takes to respond."""
     if not settings.crm_enabled:
-        return "none", None, None
+        return "none", None, None, []
 
     intent = analysis.get("intent") or "NONE"
     uid = email_payload.get("uid")
@@ -240,6 +399,10 @@ async def after_email_analysis(
     outcome_reference: str | None = None
     case_ref: str | None = None
     crm_status, crm_reference = "none", None
+    # Which case the CRM thinks this email was about. Filled from whichever
+    # submission ack comes back; stays empty if the CRM offered nothing, or is
+    # old enough not to know the field.
+    suggestions: list[dict] = []
 
     uploaded = await _upload_attachments(attachments or [])
 
@@ -271,8 +434,10 @@ async def after_email_analysis(
                 "safeguarding_flags": _safeguarding_flags(analysis.get("safeguarding_flags")),
                 "source_payload": {"raw_email_subject": subject, "thread_id": uid},
                 "attachments": uploaded,
+                **identity_of(analysis),
             }
             res = await crm_client.submit_referral(payload)
+            suggestions = _suggestions_of(res)
             # Normally the CRM is holding this for a coordinator and has
             # created no referral, so the review item is the only reference
             # there is. `reference` covers a CRM from before the gate.
@@ -289,64 +454,83 @@ async def after_email_analysis(
                 # that endpoint — /intake/communication now 422s on request_type/
                 # meeting_reference/etc., and refuses category CHANGE_OR_CANCEL_SESSION/
                 # CANCELLATION outright (CRM Integration Guide v2 §4/§5, rule 2).
-                meeting_reference = analysis.get("meeting_reference") or None
-                if case_ref and meeting_reference:
-                    payload = {
-                        "case_ref": case_ref,
-                        "meeting_reference": meeting_reference,
-                        "request_type": intent,
-                        "channel": "EMAIL",
-                        "occurred_at": occurred_at,
-                        "summary": summary or subject or "",
-                        "subject": subject,
-                        "participant_name": sender,
-                        "participant_address": from_email,
-                        "attachments": uploaded,
-                        "external_ref": uid,
-                        "source_payload": {"thread_id": uid},
-                    }
-                    if analysis.get("preferred_start_at"):
-                        payload["preferred_start_at"] = analysis["preferred_start_at"]
-                    res = await crm_client.submit_change_request(payload)
-                    crm_status, crm_reference = _submission_outcome(
-                        res, created_reference=case_ref
-                    )
-                    outcome = "CHANGE_REQUEST_RAISED"
-                    outcome_reference = crm_reference
-                else:
-                    # Can't identify the session (or even the case) to raise a change
-                    # against — rule 3: don't force it through §4, log the contact and
-                    # let a coordinator resolve it instead of guessing.
-                    log.info(
-                        "%s downgraded to activity-only, missing %s: email uid=%s",
-                        intent, "case_ref" if not case_ref else "meeting_reference", uid,
-                    )
-                    crm_status = "skipped"
-                    outcome = "SKIPPED_NO_CASE"
-            elif not case_ref:
-                log.info("communication skipped, no case_ref found: email uid=%s", uid)
-                crm_status = "skipped"
-                outcome = "SKIPPED_NO_CASE"
-            else:
+                #
+                # It used to be sent only when BOTH a case and a session reference
+                # had been found, and dropped otherwise. Both are optional on the
+                # CRM's intake schema, and a change request with neither still
+                # reaches a coordinator who can supply them -- whereas a dropped
+                # one reaches nobody. A family asking to move a session is the last
+                # contact that should go unanswered because they did not quote a
+                # reference. The voice agent removed the same rule for the same
+                # reason; see its `crm_sync`.
                 payload = {
                     "case_ref": case_ref,
+                    "meeting_reference": analysis.get("meeting_reference") or None,
+                    "request_type": intent,
                     "channel": "EMAIL",
-                    "direction": "INBOUND",
-                    "category": "EXISTING_CASE",
                     "occurred_at": occurred_at,
+                    "summary": summary or subject or _NO_SUMMARY,
                     "subject": subject,
-                    "summary": summary or subject or "",
                     "participant_name": sender,
                     "participant_address": from_email,
                     "attachments": uploaded,
                     "external_ref": uid,
                     "source_payload": {"thread_id": uid},
+                    **identity_of(analysis),
+                }
+                if analysis.get("preferred_start_at"):
+                    payload["preferred_start_at"] = analysis["preferred_start_at"]
+                res = await crm_client.submit_change_request(payload)
+                suggestions = _suggestions_of(res)
+                crm_status, crm_reference = _submission_outcome(
+                    res, created_reference=case_ref
+                )
+                outcome = "CHANGE_REQUEST_RAISED"
+                outcome_reference = crm_reference
+            else:
+                # CASE_COMMUNICATION, and anything this agent does not recognise,
+                # is filed as a communication for review.
+                #
+                # `case_ref` being absent used to mean nothing was sent at all
+                # (SKIPPED_NO_CASE). That was not a CRM requirement: `case_ref` is
+                # optional on its intake schema, and /intake/communication
+                # deliberately does not resolve it, because "a wrong reference
+                # should be something the reviewer sees and corrects, not a 404 at
+                # three in the morning that loses the contact".
+                #
+                # So the judgement about whether an email belongs to a case now
+                # belongs to a coordinator, which is the only place it can be made:
+                # the agent cannot search the CRM, and an email it could not match
+                # is exactly the one a person needs to see.
+                payload = {
+                    "case_ref": case_ref,
+                    "channel": "EMAIL",
+                    "direction": "INBOUND",
+                    # EXISTING_CASE is a claim about the email, so it is only made
+                    # for one that was read as being about a case. Anything else is
+                    # GENERAL -- honestly unclassified, rather than asserted to
+                    # belong to a case nobody has identified.
+                    "category": "EXISTING_CASE" if intent == "CASE_COMMUNICATION" else "GENERAL",
+                    "occurred_at": occurred_at,
+                    "subject": subject,
+                    # The CRM's strict schema requires a non-empty summary at
+                    # approval. An analysis that produced none would otherwise fail
+                    # in front of the reviewer rather than here.
+                    "summary": summary or subject or _NO_SUMMARY,
+                    "participant_name": sender,
+                    "participant_address": from_email,
+                    "attachments": uploaded,
+                    "external_ref": uid,
+                    "source_payload": {"thread_id": uid},
+                    **identity_of(analysis),
                 }
                 res = await crm_client.submit_communication(payload)
+                suggestions = _suggestions_of(res)
                 crm_status, crm_reference = _submission_outcome(
                     res, created_reference=case_ref
                 )
                 outcome, outcome_reference = "COMMUNICATION_LOGGED", crm_reference
+
     except Exception as exc:
         log.warning("CRM submission failed: email uid=%s intent=%s: %s", uid, intent, exc)
         crm_status = "failed"
@@ -355,6 +539,10 @@ async def after_email_analysis(
         # all (crm_status="failed" is visible on our own side only) — so this
         # still logs an activity row, just as NO_ACTION, not a made-up value.
         outcome, outcome_reference, case_ref = "NO_ACTION", None, None
+        # Dropped with the rest. A suggestion read off an ack that was followed
+        # by a failure describes a submission that may not have landed, and a
+        # case shown against an email the CRM never accepted is worse than none.
+        suggestions = []
 
     # A reply quoting a referral the CRM already issued — a family returning their
     # completed Part 2, or a bounce for mail the CRM sent them. Neither has an
@@ -371,4 +559,4 @@ async def after_email_analysis(
         outcome_reference=outcome_reference, case_ref=case_ref,
         sender=sender, from_email=from_email, uid=uid,
     )
-    return crm_status, crm_reference, activity_ref
+    return crm_status, crm_reference, activity_ref, suggestions

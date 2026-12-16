@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, field_validator
 
+from . import case_review
 from .models import Email, Folder
 
 
@@ -66,6 +67,60 @@ class AgentConfigIn(BaseModel):
 
 
 # ---- serializers (ORM -> frontend JSON) ----
+#: What is kept from a `crm_case` entry when it is served to the UI. A whitelist:
+#: the CRM owns the shape of what it sends and a field it adds later must not
+#: start appearing on screen without anyone deciding that it should. Identical to
+#: the voice agent's `_CRM_CASE_KEYS`, so one component renders both.
+_CRM_CASE_KEYS = (
+    "status",
+    "case_ref",
+    # The CRM's own id for the case, present only on a confirmation and only from
+    # a CRM that sends it. The screen uses it to link to the case; it is an
+    # opaque identifier and says nothing about anybody, so it is as safe to
+    # expose as the reference beside it.
+    "case_id",
+    "family_name",
+    "confidence",
+    "band",
+    "reasons",
+    "alternatives",
+    "at",
+)
+
+#: The only two things `crm_case.status` may say. Anything else is dropped whole.
+#: The distinction between a machine's guess and a person's decision is the
+#: entire point of the column, and a third value appearing from a CRM change must
+#: not be rendered as either one.
+_CRM_CASE_STATUSES = ("suggested", "confirmed")
+
+
+def _crm_case(e: Email) -> dict:
+    """What the CRM says about this email's case, safe to show.
+
+    `{}` for an email the CRM has said nothing about, one that predates this, and
+    one whose column holds something unexpected -- all three mean "nothing to
+    show". Never raises: a malformed value costs the panel, not the page.
+
+    A value with no recognised `status` is dropped entirely rather than shown
+    without one, because a reader that cannot tell a suggestion from a
+    confirmation is exactly the failure this guards against.
+    """
+    # `e.crm_case`, not `getattr(e, "crm_case", None)`: dynamic attribute
+    # lookup is forbidden anywhere in `app/` (tests/test_no_ungated_send.py's
+    # NO_DYNAMIC_LOOKUP), because it is how a module reaches a send transport by
+    # a computed name and evades every text-matching guard there. The column is
+    # declared on the model, so the attribute always exists; a row written
+    # before the migration ran simply holds None, which the check below covers.
+    raw = e.crm_case
+    if not isinstance(raw, dict):
+        return {}
+    if raw.get("status") not in _CRM_CASE_STATUSES:
+        return {}
+    if not str(raw.get("case_ref") or "").strip():
+        return {}
+    return {k: raw[k] for k in _CRM_CASE_KEYS if raw.get(k) not in (None, "", [])}
+
+
 def serialize_email(e: Email) -> dict:
     return {
         "id": e.id,
@@ -91,6 +146,23 @@ def serialize_email(e: Email) -> dict:
         "intent": e.intent,
         "crmStatus": e.crm_status,
         "crmReference": e.crm_reference,
+        # The CRM's reference for this email's place in the review queue, set
+        # when it is submitted and never changed afterwards. Distinct from
+        # `crmReference`, which follows the outcome: after a decision there was
+        # otherwise nowhere on screen saying which queue item the email had been.
+        "activityRef": e.activity_ref,
+        # Which case the CRM thinks (status "suggested") or a coordinator has
+        # confirmed (status "confirmed") this email belongs to. Absent (not {})
+        # when there is nothing to show, so the UI renders the panel only when
+        # the key is there.
+        **({"crmCase": crm_case} if (crm_case := _crm_case(e)) else {}),
+        # Why this email's case needs a coordinator, or null when it does
+        # not: "unverified_match" for a suggestion too weak or too close to act
+        # on unchecked, "unmatched" for a email that plainly concerns an
+        # existing case but matched none. Always present, null included -- a
+        # list has to be able to tell "reviewed, nothing wanted" from "this
+        # email predates the field", and an absent key reads as neither.
+        "caseReview": case_review.case_review_reason(e.crm_case, e.intent, e.crm_status),
         "folderId": e.folder_id,
         "archivedAt": e.archived_at.isoformat() if e.archived_at else None,
         "archivedBy": e.archived_by,

@@ -135,7 +135,80 @@ class CrmFields(BaseModel):
     )
 
 
-class MailAnalysis(CrmFields):
+class WriterIdentity(BaseModel):
+    """Who wrote in, in their own words — the identifiers a case match is made from.
+
+    The email counterpart of `CallerIdentity`, and deliberately a separate class
+    rather than a reuse of it. The field *names* are identical because they have
+    to be: the CRM matches on these exact keys (see `crm_sync._IDENTITY_FIELDS`
+    on both agents), so a better-reading `writer_name_stated` would be carried
+    all the way to the CRM and silently ignored there. The *descriptions*
+    differ because they are what the model is actually told, and `CallerIdentity`
+    says "as they say it", "spoken aloud", "callers spell these out" — all of
+    which is wrong guidance for reading an email and would degrade the answer.
+
+    Why this is needed at all, and it is the same reason `CallerIdentity` was:
+    every identifying field on `CrmFields` is documented "only for REFERRAL", so
+    a family emailing about a case they already have was analysed with nothing
+    identifying extracted. An email that did not quote a case reference could
+    therefore not be matched to anything -- and, until this, was not even sent:
+    `crm_sync` skipped it as SKIPPED_NO_CASE. These six are asked for on *every*
+    email, whatever the intent.
+
+    Everything here is what the sender wrote, not what is true. People misspell
+    their own children's names and transpose digits, so these are evidence for a
+    coordinator to confirm, never a fact to file against a case unchecked.
+    """
+
+    caller_name_stated: str = Field(
+        default="",
+        description=(
+            "The sender's own name as they give it in the message itself — a "
+            "sign-off, or an introduction in the body. Not the display name on "
+            "the From line. Empty if they never give it."
+        ),
+    )
+    date_of_birth: str = Field(
+        default="",
+        description=(
+            "A date of birth given for anyone in the message — a child or an "
+            "adult — exactly as written. Empty if none is given."
+        ),
+    )
+    contact_number_stated: str = Field(
+        default="",
+        description=(
+            "A phone number the sender gives to be reached on. Often in a "
+            "signature. Empty if none is given."
+        ),
+    )
+    caller_email_stated: str = Field(
+        default="",
+        description=(
+            "A DIFFERENT email address the sender asks to be contacted on "
+            "instead of the one they wrote from. Empty unless they actually ask "
+            "for that — never copy the From address here, and never an address "
+            "belonging to Project West itself."
+        ),
+    )
+    mentioned_names: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Every other person's name mentioned — children, family members, "
+            "social workers, solicitors. Empty list if none."
+        ),
+    )
+    mentioned_references: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Any reference, code or number quoted that could identify a case or "
+            "a family, copied verbatim — including court and local-authority "
+            "references that are not Project West's own format. Empty list if none."
+        ),
+    )
+
+
+class MailAnalysis(CrmFields, WriterIdentity):
     summary: str = Field(description="One-line summary of what the email is asking for")
     category: taxonomy.Category = Field(
         default="unclassified",
@@ -177,6 +250,11 @@ def analyze_email(email: dict) -> MailAnalysis:
     # family. The reference is decisive: the CRM issued it, so the referral exists.
     if result.intent == "REFERRAL" and _REFERRAL_REF_RE.search(text):
         result.intent = "NONE"
+    # Last, so it trims whatever the branches above left behind. Takes the email
+    # so the contact-address guard has the From line to compare against; without
+    # it a stated address cannot be told from the sender's own and is kept, which
+    # is the harmless direction for a field a coordinator reads.
+    _tidy_writer_identity(result, email)
     return result
 
 
@@ -229,7 +307,30 @@ def _analyze_llm(email: dict) -> MailAnalysis:
         "- CANCEL: asking to cancel a session/appointment.\n"
         "- NONE: none of the above.\n"
         "Never invent a case reference, meeting reference, or name that isn't literally in "
-        "the message — leave the field blank instead."
+        "the message — leave the field blank instead.\n\n"
+        # Asked for on EVERY email regardless of intent. The CRM matches a
+        # message to a case on these, and the commonest real email -- a family
+        # writing about a case they already have, quoting no reference -- sets
+        # none of the REFERRAL fields above. Without these there is nothing for
+        # the CRM to match on and the contact reaches a coordinator unlinked.
+        "Finally, and for EVERY email whatever its intent, extract who wrote in. "
+        "These are used to match the message to an existing case, so give them "
+        "even when the message is a referral or is about nothing in particular:\n"
+        "- caller_name_stated: the sender's own name as written in the message "
+        "(a sign-off or an introduction), not the display name on the From line.\n"
+        "- date_of_birth: any date of birth given, for a child or an adult, as written.\n"
+        "- contact_number_stated: a phone number they give to be reached on, "
+        "often in a signature.\n"
+        "- caller_email_stated: a DIFFERENT address they ask to be contacted on "
+        "instead of the one they wrote from. Leave blank otherwise — do not copy "
+        "the From address, and never an @projectwest address.\n"
+        "- mentioned_names: every other person named — children, family, social "
+        "workers, solicitors.\n"
+        "- mentioned_references: any reference, code or number quoted that could "
+        "identify a case or family, verbatim, including court and local-authority "
+        "references in formats that are not Project West's own.\n"
+        "Copy these only from the message. An invented name or date of birth is "
+        "worse than a blank: it is evidence a coordinator may act on."
     )
     human = (
         f"From: {email.get('from')} <{email.get('fromEmail')}>\n"
@@ -605,6 +706,65 @@ def _tidy_identity(result: CallAnalysis, call: dict | None = None) -> None:
         )
         if confirmed and local not in _ORG_MAILBOXES:
             result.caller_email_stated = email
+
+    for field in ("mentioned_names", "mentioned_references"):
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in getattr(result, field, None) or []:
+            text = str(item).strip()[:_IDENTITY_MAX_LEN]
+            key = text.casefold()
+            if not text or key in seen:
+                continue
+            seen.add(key)
+            out.append(text)
+            if len(out) >= _IDENTITY_MAX_ITEMS:
+                break
+        setattr(result, field, out)
+
+
+def _tidy_writer_identity(result: "MailAnalysis", email: dict | None = None) -> None:
+    """Trim, cap and de-duplicate an email's extracted identifiers, in place.
+
+    The email counterpart of `_tidy_identity`, and much shorter than it for a
+    reason worth stating: almost everything that function guards against is an
+    artefact of *transcription*. A misheard digit, a number echoed back from the
+    prompt's "Caller:" header, an address spelled out letter by letter -- none of
+    those exist here. An email body is written text that the sender chose, so the
+    value in the field is the value they typed, and there is nothing to confirm
+    it against.
+
+    What does carry over is the mailbox check. `caller_email_stated` means "write
+    to me here instead", so two values are wrong in it whatever the model
+    thought: the address the message already came FROM (which is sent
+    authoritatively as `participant_address` and is not a second contact
+    method), and an organisation's shared mailbox -- including Project West's
+    own, which appears in quoted footers on most replies.
+
+    `case_ref` is deliberately NOT touched here, exactly as in `_tidy_identity`:
+    it stays governed by `_find_case_ref`, because it is the one field the CRM
+    looks up literally, whereas `mentioned_references` is read by a person and
+    can hold anything.
+    """
+    for field in ("caller_name_stated", "date_of_birth", "contact_number_stated"):
+        value = (getattr(result, field, "") or "").strip()
+        setattr(result, field, value[:_IDENTITY_MAX_LEN])
+
+    # ── the contact-address guard ────────────────────────────────────────────
+    stated = (getattr(result, "caller_email_stated", "") or "").strip().lower()
+    if stated:
+        from_email = str((email or {}).get("fromEmail") or "").strip().lower()
+        match = _EMAIL_RE.fullmatch(stated)
+        if not match or stated == from_email:
+            # Not an address at all, or the one we already have. Either way it
+            # is not a second way to reach anybody.
+            result.caller_email_stated = ""
+        else:
+            local = stated.split("@", 1)[0]
+            # A shared mailbox is a destination, not a person. Matched on the
+            # local part alone so it holds for any organisation's domain,
+            # Project West's included -- a quoted footer puts `info@` in front
+            # of the model on most replies.
+            result.caller_email_stated = "" if local in _ORG_MAILBOXES else stated
 
     for field in ("mentioned_names", "mentioned_references"):
         seen: set[str] = set()

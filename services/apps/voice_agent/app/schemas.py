@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from pydantic import BaseModel
 
+from . import case_review
 from .models import InternalNote, Notification, Recording
 
 
@@ -188,6 +189,17 @@ def serialize_recording(r: Recording) -> dict:
         # CRM has offered neither, so the UI shows the panel only when there is
         # something in it -- same rule as `extracted` above.
         **({"crmCase": crm_case} if (crm_case := _crm_case(r)) else {}),
+        # Why this call's case needs a coordinator, or null when it does
+        # not: "unverified_match" for a suggestion too weak or too close to act
+        # on unchecked, "unmatched" for a call that plainly concerns an
+        # existing case but matched none. Always present, null included -- a
+        # list has to be able to tell "reviewed, nothing wanted" from "this
+        # call predates the field", and an absent key reads as neither.
+        # `getattr` for the same reason `_crm_case` above uses it: the serializer
+        # is called on lightweight stand-ins in the suite, not only on ORM rows.
+        "caseReview": case_review.case_review_reason(
+            getattr(r, "crm_case", None), r.intent, r.crm_status
+        ),
         # An archived copy makes a recording playable whatever its source was,
         # so it is checked first; the rest is the pre-archive rule, which still
         # governs every row with no stored copy.

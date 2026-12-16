@@ -124,12 +124,46 @@ class TestItRecordsTheDecision:
         """Never guess that something was created. An ack this agent does not
         recognise means the CRM knows something it does not, and the safe
         reading is that the decision has not been taken."""
-        email = an_email(crm_status="sent")
+        email = an_email(crm_status="pending_approval")
         session = FakeSession(email)
         await crm_callback(
             body(review_status="SOMETHING_NEW"), x_callback_secret=SECRET, session=session
         )
         assert email.crm_status == "pending_approval"
+
+    async def test_an_unknown_status_does_not_undo_a_decision(self):
+        """The other half of the rule above, and the reason it is not simply
+        "always write pending_approval".
+
+        This email has been applied: a coordinator looked at it and a CRM record
+        exists. An ack this agent cannot read is not grounds to display that as
+        still awaiting approval -- the decision is the more reliable fact, and a
+        duplicate delivery of an older callback arrives looking exactly like
+        this. Reverting would discard a recorded decision on a court-facing
+        record, which is the one direction this column must not move in.
+        """
+        for decided in ("sent", "rejected", "failed"):
+            email = an_email(crm_status=decided)
+            session = FakeSession(email)
+            await crm_callback(
+                body(review_status="SOMETHING_NEW"),
+                x_callback_secret=SECRET,
+                session=session,
+            )
+            assert email.crm_status == decided
+
+    async def test_a_late_pending_callback_does_not_undo_a_decision(self):
+        """The same protection for a status this agent *does* recognise.
+
+        PENDING_REVIEW is a legitimate ack, and a retry of one delivered after
+        the decision is the commonest way it arrives out of order.
+        """
+        email = an_email(crm_status="sent")
+        session = FakeSession(email)
+        await crm_callback(
+            body(review_status="PENDING_REVIEW"), x_callback_secret=SECRET, session=session
+        )
+        assert email.crm_status == "sent"
 
 
 class TestItIsQuietAboutWhatIsNotOurs:

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import hmac
+import logging
 
 from fastapi import (
     APIRouter,
@@ -19,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from platform_orchestration import NotAuthorized, WorkflowState
 
-from . import crypto, graph_client, mail_client, orchestration, pipeline, sync
+from . import case_review, crypto, graph_client, mail_client, orchestration, pipeline, sync
 from .config import settings
 from .db import get_session
 from .deps import mailbox_scope, require
@@ -41,8 +42,42 @@ from .schemas import (
 
 router = APIRouter()
 
+log = logging.getLogger("mail_agent.api")
+
 READ = f"{settings.app_key}:emails.read"
 WRITE = f"{settings.app_key}:emails.write"
+
+#: How the CRM's review decision maps onto `Email.crm_status`. A status absent
+#: from this table is not guessed at -- see `crm_callback`. Mirrors the voice
+#: agent's map of the same name; the CRM sends both agents the same vocabulary.
+CRM_STATUS_MAP: dict[str, str | None] = {
+    "APPLIED": "sent",
+    "REJECTED": "rejected",
+    "APPLY_FAILED": "failed",
+    # Decided, but the CRM has not carried it out yet; still waiting here too.
+    "APPROVED": "pending_approval",
+    "PENDING_REVIEW": "pending_approval",
+    # Nothing was proposed, so there is nothing for this email to be waiting on.
+    "NOT_REQUIRED": None,
+}
+
+#: States that mean the CRM has finished with a submission. Never overwritten by
+#: a later "still waiting" callback. "none" and "skipped" are absent because
+#: nothing was submitted for them, so a decision arriving later is news rather
+#: than a regression.
+CRM_DECIDED = frozenset({"sent", "rejected", "failed"})
+
+
+def _secret_matches(presented: str, expected: str) -> bool:
+    """Constant-time comparison of the shared callback secret.
+
+    Compared as bytes, not as str: `hmac.compare_digest` rejects a str holding
+    any non-ASCII character with a TypeError, so comparing the header directly
+    turns a malformed request into a 500 and makes the endpoint look broken
+    rather than simply unauthorised. Encoding both sides first compares bytes,
+    which carries no such restriction and is still constant time.
+    """
+    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
 
 
 @router.get("/emails/by-ext/{ext_id:path}")
@@ -101,7 +136,7 @@ async def crm_callback(
     must fail closed.
     """
     expected = settings.crm_callback_secret
-    if not expected or not hmac.compare_digest(x_callback_secret, expected):
+    if not expected or not _secret_matches(x_callback_secret, expected):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bad callback secret")
 
     ext_id = (body.get("external_ref") or "").strip()
@@ -115,17 +150,68 @@ async def crm_callback(
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     review_status = (body.get("review_status") or "").upper()
-    if review_status == "APPLIED":
-        e.crm_status = "sent"
+    # An unrecognised ack means the CRM knows something this agent does not, and
+    # the safe reading stays "the decision has not been taken" -- it must never
+    # be read as "created". So it maps to pending_approval rather than being
+    # dropped, and then meets the same already-decided guard as everything else
+    # below. That guard is the whole change here: the previous version wrote
+    # pending_approval unconditionally, so an unrecognised status -- or a
+    # duplicate delivery of an old one -- reverted an email a coordinator had
+    # already applied back to "awaiting approval", discarding a recorded
+    # decision on a court-facing record.
+    if review_status not in CRM_STATUS_MAP:
+        log.warning(
+            "crm callback: unrecognised review_status %r for ext_id=%s, "
+            "reading it as still waiting",
+            review_status,
+            ext_id,
+        )
+    target = CRM_STATUS_MAP.get(review_status, "pending_approval")
+    if target is None:
+        # A decision the CRM has not taken yet, or one with nothing to convey.
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    if target == "pending_approval" and e.crm_status in CRM_DECIDED:
+        # Out of order, or a duplicate of an older callback. An email that has
+        # been applied or refused must not walk backwards to awaiting-review
+        # because a retry arrived late.
+        log.info(
+            "crm callback: ext_id=%s already %s, not reverting to pending",
+            ext_id,
+            e.crm_status,
+        )
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    # Idempotent: the same callback delivered twice writes the same value.
+    e.crm_status = target
+    if target == "sent":
         e.crm_reference = body.get("applied_reference") or e.crm_reference
-    elif review_status == "REJECTED":
-        e.crm_status = "rejected"
-    elif review_status == "APPLY_FAILED":
-        e.crm_status = "failed"
-    else:
-        e.crm_status = "pending_approval"
+        # A person has decided. `case_ref` on the callback is the case they filed
+        # it against, if it became a case record at all -- a referral becomes a
+        # referral submission and carries none, which is why this is conditional
+        # rather than assumed.
+        #
+        # This replaces any suggestion that was there. That is the whole point:
+        # from here the screen says a coordinator confirmed this case, not that
+        # the CRM guessed it.
+        confirmed = (body.get("case_ref") or "").strip()
+        if confirmed:
+            case: dict[str, str] = {
+                "status": "confirmed",
+                "case_ref": confirmed,
+                "at": datetime.now(timezone.utc).isoformat(),
+            }
+            # The CRM's own id for that case, which is what its case page
+            # resolves -- the reference above is for a person to read, not for a
+            # URL. Stored only when the CRM sent one, so the key is absent rather
+            # than null on a callback from a CRM that predates it, and the screen
+            # offers a link only when it has somewhere to point.
+            case_id = str(body.get("case_id") or "").strip()
+            if case_id:
+                case["case_id"] = case_id
+            e.crm_case = case
 
     await session.commit()
+    log.info("crm callback ext_id=%s -> %s", ext_id, e.crm_status)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -636,6 +722,66 @@ async def list_alerts(
             "flags": list(e.flags or []),
             "createdAt": e.received_at.isoformat() if e.received_at else None,
             "archived": e.archived_at is not None,
+        })
+
+    # Emails whose CASE needs a coordinator, which is a different question from
+    # whether the email itself was escalated: a routine, correctly classified
+    # email can still be filed against the wrong family, or against none at all.
+    # Before this they were visible only by opening each email in turn, which is
+    # not a review anybody performs -- the acceptance criterion is that no
+    # communication is silently lost, and a record nobody can find has been lost
+    # in every sense that matters.
+    #
+    # Scoped exactly like the query above, and for the same reason: the message
+    # quotes the subject line, so an unscoped query here hands someone the
+    # subjects of mail they are not authorised to open.
+    #
+    # A second query, column-projected, rather than widening the one above:
+    # these rows are selected by intent and by having an opinion stored at all,
+    # which on a healthy mailbox is most of them, and the first query pulls
+    # whole emails. Projecting keeps body/summary/draft_reply out of it.
+    review_rows = list(await session.execute(
+        select(
+            Email.id, Email.subject, Email.priority, Email.flags,
+            Email.received_at, Email.archived_at, Email.crm_case, Email.intent,
+            Email.restricted, Email.crm_status,
+        ).where(
+            Email.mailbox_id.in_(scope.narrow(None)),
+            or_(
+                Email.crm_case.isnot(None),
+                Email.intent.in_(sorted(case_review.CASE_BOUND_INTENTS)),
+            ),
+        )
+    ))
+    for row in review_rows:
+        if row.restricted:
+            # Deliberately silent, and gated on the column rather than on
+            # `route`: the restriction ratchet can mark an item from its arrival
+            # address alone, leaving a restricted email whose route says
+            # something else. Such an email already raises the restricted alert
+            # above; a second entry quoting its subject and the family it may
+            # belong to would disclose by the back door exactly what §7.2 keeps
+            # behind the clearance check.
+            continue
+        reason = case_review.case_review_reason(row.crm_case, row.intent, row.crm_status)
+        if reason is None:
+            continue
+        if reason == case_review.REVIEW_UNVERIFIED:
+            message = f'Case match needs verifying before it can be relied on: "{row.subject}"'
+        else:
+            message = f'No case matched, and this email concerns an existing one: "{row.subject}"'
+        alerts.append({
+            # Not "a-{id}": an email can legitimately raise both an escalation
+            # alert and this one, and two entries sharing an id would collide in
+            # the UI's keyed list.
+            "id": f"case-{row.id}",
+            "emailId": row.id,
+            "type": "case_match",
+            "message": message,
+            "priority": row.priority,
+            "flags": list(row.flags or []),
+            "createdAt": row.received_at.isoformat() if row.received_at else None,
+            "archived": row.archived_at is not None,
         })
     return alerts
 
