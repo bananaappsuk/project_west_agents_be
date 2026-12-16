@@ -291,17 +291,22 @@ async def analyze_and_persist(
         # rather than inside the persist transaction below means a slow or failing
         # CRM call can never hold a pooled connection open or roll back rows that
         # already finished processing.
-        async def do_crm(email_id: str, a: dict, ok: bool) -> tuple[str, str, str | None, str | None]:
+        async def do_crm(
+            email_id: str, a: dict, ok: bool
+        ) -> tuple[str, str, str | None, str | None, list[dict]]:
             if not ok:
-                return email_id, "none", None, None
+                return email_id, "none", None, None, []
             async with sem:
-                status, ref, activity_ref = await crm_sync.after_email_analysis(
+                status, ref, activity_ref, suggestions = await crm_sync.after_email_analysis(
                     payload_by_id[email_id], a, (attachments_by_id or {}).get(email_id)
                 )
-                return email_id, status, ref, activity_ref
+                return email_id, status, ref, activity_ref, suggestions
 
         crm_results = await asyncio.gather(*(do_crm(eid, a, ok) for eid, a, ok, _sent in sent_results))
-        crm_by_id = {eid: (status, ref, activity_ref) for eid, status, ref, activity_ref in crm_results}
+        crm_by_id = {
+            eid: (status, ref, activity_ref, suggestions)
+            for eid, status, ref, activity_ref, suggestions in crm_results
+        }
 
         high = 0
         async with SessionLocal() as s:
@@ -332,7 +337,21 @@ async def analyze_and_persist(
                     if e.priority == "High":
                         high += 1
                     e.intent = a.get("intent") or "NONE"
-                    e.crm_status, e.crm_reference, e.activity_ref = crm_by_id.get(email_id, ("none", None, None))
+                    (
+                        e.crm_status,
+                        e.crm_reference,
+                        e.activity_ref,
+                        _suggestions,
+                    ) = crm_by_id.get(email_id, ("none", None, None, []))
+                    # Only ever a suggestion here, and only ever when the CRM
+                    # offered one. A confirmation is written by `api.crm_callback`
+                    # alone, from a coordinator's decision, and must not be
+                    # overwritten by a later re-analysis of the same email: an
+                    # agent's guess replacing a person's decision is the one
+                    # direction this column must never move in.
+                    _suggested = crm_sync.suggested_case(_suggestions)
+                    if _suggested and (e.crm_case or {}).get("status") != "confirmed":
+                        e.crm_case = _suggested
 
                     suggested_reply = a.get("suggested_reply", "") or ""
                     if not e.needs_reply:

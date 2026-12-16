@@ -93,6 +93,27 @@ class Email(Base):
     # cross-referencing log entry sent for every email regardless of crm_status,
     # not to be confused with crm_reference (the referral/case outcome, if any).
     activity_ref: Mapped[str | None] = mapped_column(String, nullable=True)
+    # What the CRM says this email is about, case-wise. Two distinct things in
+    # one column, told apart by `status`:
+    #
+    #   {"status": "suggested", "case_ref": ..., "confidence": 87,
+    #    "band": "likely", "reasons": [...], "alternatives": [...], "at": "..."}
+    #       -- the CRM's own arithmetic, returned on the submission ack. A
+    #          guess. Nothing has been linked and nobody has looked at it.
+    #
+    #   {"status": "confirmed", "case_ref": ..., "at": "..."}
+    #       -- a coordinator approved this email against that case. A fact,
+    #          arriving on the CRM callback.
+    #
+    # Kept in one column precisely so the two cannot be displayed as the same
+    # thing: anything reading it has to look at `status` to say anything at
+    # all. A confirmed value is never overwritten by a later suggestion --
+    # see `api.crm_callback` and `pipeline`.
+    #
+    # NULL means the CRM has said nothing about this email. Mirrors
+    # `voice_agent.models.Recording.crm_case` field for field, deliberately: the
+    # two agents feed one review queue and one screen vocabulary.
+    crm_case: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # ── Project West mailbox identity and receiving-address evidence ──────────
     # THE authorization key. Every read filters on it; set at insert and never
     # written again (see the immutability trigger in migrate_pw_mailbox_model.sql).

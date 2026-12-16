@@ -246,7 +246,10 @@ def patched_pipeline(monkeypatch, store, patched_sessions):
         }
 
     async def fake_crm(_payload, _analysis, _attachments):
-        return "none", None, None
+        # Four values since `after_email_analysis` also returns the CRM's case
+        # suggestions; [] is "the CRM offered none", which is what a stub should
+        # say rather than inventing a match.
+        return "none", None, None, []
 
     monkeypatch.setattr(pipeline.agent_client, "analyze_email", fake_analyze)
     monkeypatch.setattr(pipeline.crm_sync, "after_email_analysis", fake_crm)

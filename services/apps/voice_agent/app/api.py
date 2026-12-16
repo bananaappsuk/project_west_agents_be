@@ -31,6 +31,7 @@ from . import (
     agent_client,
     archive,
     bt_client,
+    case_review,
     internal_note_sync,
     pipeline,
     s3_client,
@@ -130,6 +131,58 @@ async def list_alerts(claims: dict = Depends(require(READ)), session: AsyncSessi
             "priority": "High" if restricted else r.priority,
             "flags": list(r.flags or []),
             "createdAt": r.created_at.isoformat() if r.created_at else None,
+        })
+
+    # Calls whose CASE needs a coordinator, which is a different question from
+    # whether the call itself was escalated: a routine, low-risk, correctly
+    # classified call can still be sitting against the wrong family, or against
+    # none at all. Before this they were visible only by opening each call's own
+    # page one at a time, which is not a review anybody performs -- the
+    # acceptance criterion is that no communication is silently lost, and a
+    # record nobody can find has been lost in every sense that matters.
+    #
+    # A second query, column-projected, rather than widening the one above:
+    # these rows are selected by intent and by having an opinion stored at all,
+    # which on a healthy deployment is most of them, and the first query pulls
+    # whole recordings. Projecting keeps transcript/summary/ai_reply out of it.
+    review_rows = list(await session.execute(
+        select(
+            Recording.id, Recording.label, Recording.caller, Recording.priority,
+            Recording.flags, Recording.created_at, Recording.crm_case,
+            Recording.intent, Recording.route, Recording.crm_status,
+        ).where(
+            or_(
+                Recording.crm_case.isnot(None),
+                Recording.intent.in_(sorted(case_review.CASE_BOUND_INTENTS)),
+            )
+        )
+    ))
+    for row in review_rows:
+        if row.route == "safeguarding_restricted":
+            # Deliberately silent. This call already raises the restricted alert
+            # above, so a coordinator is already being sent to it, and a second
+            # entry naming the case it may belong to would disclose by the back
+            # door the family detail that §7.2 keeps behind the clearance check.
+            continue
+        reason = case_review.case_review_reason(row.crm_case, row.intent, row.crm_status)
+        if reason is None:
+            continue
+        title = row.label or row.caller or "Unknown caller"
+        if reason == case_review.REVIEW_UNVERIFIED:
+            message = f'Case match needs verifying before it can be relied on: "{title}"'
+        else:
+            message = f'No case matched, and this call concerns an existing one: "{title}"'
+        alerts.append({
+            # Not "a-{id}": a call can legitimately raise both an escalation
+            # alert and this one, and two entries sharing an id would collide in
+            # the UI's keyed list.
+            "id": f"case-{row.id}",
+            "recordingId": row.id,
+            "type": "case_match",
+            "message": message,
+            "priority": row.priority,
+            "flags": list(row.flags or []),
+            "createdAt": row.created_at.isoformat() if row.created_at else None,
         })
     return alerts
 
@@ -1053,6 +1106,7 @@ async def stats(claims: dict = Depends(require(READ)), session: AsyncSession = D
         select(
             Recording.status, Recording.reply_status, Recording.risk,
             Recording.category, Recording.sentiment, Recording.agent,
+            Recording.crm_case, Recording.intent, Recording.crm_status,
         )
     ))
     src = source_config.load()
@@ -1071,6 +1125,14 @@ async def stats(claims: dict = Depends(require(READ)), session: AsyncSession = D
     sentiments = ["Positive", "Neutral", "Negative"]
     agents = sorted({r.agent for r in rows if r.agent})
 
+    # The case queue as a number, from the same rule the alert list and the row
+    # badges use, so the dashboard cannot report a figure the queue disagrees
+    # with.
+    reasons = [
+        case_review.case_review_reason(r.crm_case, r.intent, r.crm_status)
+        for r in rows
+    ]
+
     return {
         "total": len(rows),
         "new": sum(1 for r in rows if r.status == "new"),
@@ -1079,6 +1141,20 @@ async def stats(claims: dict = Depends(require(READ)), session: AsyncSession = D
         # Healthy means the agent can actually reach a source, not merely that a
         # settings row exists. An unconfigured deployment reports Down.
         "syncStatus": "Healthy" if (settings.cron_enabled and src.configured) else "Down",
+        "caseReview": {
+            "unverified": sum(1 for x in reasons if x == case_review.REVIEW_UNVERIFIED),
+            "unmatched": sum(1 for x in reasons if x == case_review.REVIEW_UNMATCHED),
+            # How many calls the CRM has actually answered about. Without it,
+            # zero above is ambiguous: a clear queue and an integration that was
+            # never switched on produce the same two zeros, and the dashboard
+            # must not present the second as the first. The UI shows a dash
+            # rather than a count when this is 0.
+            "assessed": sum(
+                1 for r in rows
+                if r.crm_status not in case_review.NEVER_SUBMITTED
+                or case_review.is_suggestion(r.crm_case)
+            ),
+        },
         "categoryBreakdown": [{"name": c, "count": sum(1 for r in rows if r.category == c)} for c in categories],
         "sentimentBreakdown": [{"name": s, "count": sum(1 for r in rows if r.sentiment == s)} for s in sentiments],
         "agentPerformance": [

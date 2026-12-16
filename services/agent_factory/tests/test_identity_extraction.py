@@ -188,17 +188,60 @@ def test_a_confused_transcript_cannot_put_a_paragraph_where_a_name_goes():
 
 
 # ── email must not be dragged along ─────────────────────────────────────────
-def test_the_mail_agent_is_not_asked_for_any_of_this():
-    """These live on `CallerIdentity`, mixed into `CallAnalysis` alone. Had they
-    gone on the shared `CrmFields`, every email analysis would have changed
-    too -- a different agent, a different prompt, a different CRM endpoint."""
-    identity = {
-        "caller_name_stated", "date_of_birth", "contact_number_stated",
-        "caller_email_stated", "mentioned_names", "mentioned_references",
-    }
-    assert identity & set(MailAnalysis.model_fields) == set()
-    assert identity & set(CrmFields.model_fields) == set()
-    assert identity <= set(CallAnalysis.model_fields)
+IDENTITY = {
+    "caller_name_stated", "date_of_birth", "contact_number_stated",
+    "caller_email_stated", "mentioned_names", "mentioned_references",
+}
+
+
+def test_neither_agent_is_dragged_along_by_the_other():
+    """The guard this file has always carried, and the one that still matters:
+    these must not live on the shared `CrmFields`.
+
+    Had they gone there, adding one would have changed every email analysis as a
+    side effect -- a different agent, a different prompt, a different CRM
+    endpoint. Each agent now mixes in its own class instead (`CallerIdentity`
+    for calls, `WriterIdentity` for email), so both ask for these, and each is
+    asked in wording chosen for the thing it is reading: a transcript of
+    somebody speaking, or a message somebody typed.
+
+    Email asking for them at all is deliberate and recent. Until it did, an
+    email that quoted no case reference had nothing identifying extracted and
+    could not be matched to a case -- and `crm_sync` did not even submit it.
+    """
+    assert IDENTITY & set(CrmFields.model_fields) == set()
+    assert IDENTITY <= set(CallAnalysis.model_fields)
+    assert IDENTITY <= set(MailAnalysis.model_fields)
+
+
+def test_the_two_agents_use_the_same_field_names():
+    """Not cosmetic, and the reason `WriterIdentity` reuses names that read
+    oddly for email ("caller", "stated").
+
+    The CRM matches on these exact keys. A better-reading `writer_name_stated`
+    would be carried all the way there and silently ignored, so the agent would
+    look correct and match nothing.
+    """
+    from app.llm import CallerIdentity, WriterIdentity
+
+    assert set(CallerIdentity.model_fields) == set(WriterIdentity.model_fields) == IDENTITY
+
+
+def test_each_agent_is_asked_in_its_own_words():
+    """The corollary: same names, different descriptions. `CallerIdentity` says
+    "as they say it" and "spoken aloud", which is wrong guidance for reading an
+    email and would degrade the answer if it were reused verbatim."""
+    from app.llm import CallerIdentity, WriterIdentity
+
+    for field in IDENTITY:
+        spoken = CallerIdentity.model_fields[field].description or ""
+        written = WriterIdentity.model_fields[field].description or ""
+        assert spoken and written
+        if field in ("caller_name_stated", "caller_email_stated", "contact_number_stated"):
+            assert spoken != written, (
+                "%s is described identically to both agents; the call wording "
+                "talks about speech and does not fit an email" % field
+            )
 
 
 # ── the email guard ─────────────────────────────────────────────────────────
@@ -280,3 +323,93 @@ def test_a_call_with_no_transcript_confirms_nothing():
     """Same answer the callback-number guard gives: without the words, an
     address cannot be checked, so it is not kept."""
     assert email("tayo45@hotmail.com") == ""
+
+
+# ── the email tidy pass ─────────────────────────────────────────────────────
+#
+# Far shorter than the call guards above, and deliberately. Almost everything
+# those defend against is an artefact of transcription -- a misheard digit, a
+# number echoed back from the prompt's "Caller:" header, an address spelled out
+# letter by letter. None of that exists in an email: the value in the field is
+# the value the sender typed, and there is nothing to confirm it against.
+#
+# What does carry over is the mailbox check, because `caller_email_stated` means
+# "write to me here instead" and two values are wrong in it whatever the model
+# thought.
+def _mail(**kw):
+    from app.llm import MailAnalysis
+
+    return MailAnalysis(
+        summary="s", priority="Low", needs_reply=False, confidence=0.5, **kw
+    )
+
+
+def _tidied(stated: str, from_email: str = "writer@example.com") -> str:
+    from app.llm import _tidy_writer_identity
+
+    result = _mail(caller_email_stated=stated)
+    _tidy_writer_identity(result, {"fromEmail": from_email})
+    return result.caller_email_stated
+
+
+def test_a_second_contact_address_is_kept():
+    assert _tidied("new@example.com") == "new@example.com"
+    # Normalised, so it cannot be stored two ways.
+    assert _tidied("New@Example.COM") == "new@example.com"
+
+
+def test_the_senders_own_address_is_not_a_second_way_to_reach_them():
+    """It is already sent authoritatively as `participant_address`. Repeating it
+    here claims the sender asked to be contacted somewhere else when they did
+    not."""
+    assert _tidied("writer@example.com", "writer@example.com") == ""
+    assert _tidied("Writer@Example.com", "writer@example.com") == ""
+
+
+def test_an_organisations_shared_mailbox_is_not_a_person():
+    """A quoted footer puts Project West's own `info@` in front of the model on
+    most replies, and matching on the local part alone means this holds for any
+    organisation's domain rather than needing a setting naming ours."""
+    assert _tidied("info@projectwest.org.uk") == ""
+    assert _tidied("no-reply@somecouncil.gov.uk") == ""
+    assert _tidied("enquiries@asolicitor.co.uk") == ""
+
+
+def test_something_that_is_not_an_address_is_dropped():
+    assert _tidied("I don't have email") == ""
+    assert _tidied("07700 900123") == ""
+
+
+def test_an_email_identifier_cannot_become_a_paragraph():
+    from app.llm import _tidy_writer_identity
+
+    result = _mail(
+        caller_name_stated="N" * 400,
+        mentioned_references=[f"REF-{i}" for i in range(50)],
+    )
+    _tidy_writer_identity(result, {"fromEmail": "writer@example.com"})
+    assert len(result.caller_name_stated) == 150
+    assert len(result.mentioned_references) == 20
+
+
+def test_repeated_names_collapse_keeping_the_first_spelling():
+    from app.llm import _tidy_writer_identity
+
+    result = _mail(mentioned_names=["Fictional Child", "fictional child", "  Second  "])
+    _tidy_writer_identity(result, {"fromEmail": "writer@example.com"})
+    assert result.mentioned_names == ["Fictional Child", "Second"]
+
+
+def test_without_the_email_a_stated_address_is_still_checked_for_shape():
+    """`email` is optional so the trimming can be exercised alone. Without it a
+    stated address cannot be compared against the sender's own, so it is kept --
+    the harmless direction for a field a coordinator reads."""
+    from app.llm import _tidy_writer_identity
+
+    result = _mail(caller_email_stated="someone@example.com")
+    _tidy_writer_identity(result)
+    assert result.caller_email_stated == "someone@example.com"
+
+    broken = _mail(caller_email_stated="not an address")
+    _tidy_writer_identity(broken)
+    assert broken.caller_email_stated == ""
