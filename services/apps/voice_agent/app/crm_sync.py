@@ -312,6 +312,17 @@ def _duration_seconds(duration: str) -> int | None:
     return seconds
 
 
+def crm_direction(direction: str | None) -> str | None:
+    """The CRM's spelling of a stored call direction: INBOUND / OUTBOUND.
+
+    `Recording.direction` holds "inbound" / "outbound" (or None). The CRM's
+    enum is uppercase and refuses anything else at approval, so anything not
+    recognised is None -- "not known" -- never a guess.
+    """
+    word = (direction or "").strip().upper()
+    return word if word in ("INBOUND", "OUTBOUND") else None
+
+
 def _source_payload(agent: str, recording_key: str) -> dict:
     """The sender's own context for a submission, which a reviewer never edits.
 
@@ -339,7 +350,8 @@ def _source_payload(agent: str, recording_key: str) -> dict:
 async def _log_activity(*, occurred_at: str, summary: str, outcome: str,
                          outcome_reference: str | None, case_ref: str | None,
                          caller: str | None, phone: str, duration: str, ext_id: str,
-                         source_payload: dict | None = None) -> str | None:
+                         source_payload: dict | None = None,
+                         call_direction: str | None = None) -> str | None:
     """POST /intake/activity — best-effort, never raises. Returns activity_ref or None.
     Called once per recording regardless of outcome (see module docstring)."""
     payload = {
@@ -358,6 +370,10 @@ async def _log_activity(*, occurred_at: str, summary: str, outcome: str,
         "participant_name": caller or None,
         "participant_phone": phone or None,
         "duration_seconds": _duration_seconds(duration),
+        # INBOUND / OUTBOUND, or None when not known. The CRM stores it on the
+        # review item, fills it in for a row that has none, and never
+        # overwrites one already set. A CRM that predates the field ignores it.
+        "call_direction": call_direction,
         "external_ref": ext_id,
         "source_payload": source_payload,
     }
@@ -375,6 +391,7 @@ async def after_call_analysis(
     *,
     recording_key: str = "",
     call_started_at: datetime | None = None,
+    direction: str | None = None,
 ) -> tuple[str, str | None, str | None, list[dict]]:
     """Returns (crm_status, crm_reference, activity_ref, match_suggestions).
 
@@ -388,6 +405,11 @@ async def after_call_analysis(
     existed has none, and so does a source that supplies no time, in which case
     `occurred_at` falls back to midnight on `call_date` exactly as it always
     did.
+
+    `direction` is `Recording.direction` ("inbound" / "outbound" / None), also
+    passed separately. It goes on the activity log as `call_direction` and,
+    for a communication, as `direction`. None sends what was always sent: no
+    `call_direction`, and INBOUND on a communication.
 
     `match_suggestions` is the CRM's answer to "which case was this probably
     about": candidate cases, best first, each with a confidence out of 100 and
@@ -420,6 +442,11 @@ async def after_call_analysis(
     connection open for however long the CRM API takes to respond."""
     if not settings.crm_enabled:
         return "none", None, None, []
+
+    # Which way the call went, in the CRM's spelling; None when not known.
+    # Passed separately, like `call_started_at`, because `recording_payload`
+    # is also what goes to the model.
+    call_direction = crm_direction(direction)
 
     intent = analysis.get("intent") or "NONE"
     ext_id = recording_payload.get("ext_id")
@@ -552,7 +579,9 @@ async def after_call_analysis(
             payload = {
                 "case_ref": case_ref,
                 "channel": "CALL",
-                "direction": "INBOUND",
+                # What the phone system said, where known. Unknown stays
+                # INBOUND, which is what every call was sent as before.
+                "direction": call_direction or "INBOUND",
                 # EXISTING_CASE is a claim about the call, so it is only made for
                 # a call that was read as being about a case. Anything else is
                 # GENERAL — honestly unclassified, rather than asserted to belong
@@ -595,5 +624,6 @@ async def after_call_analysis(
         outcome_reference=outcome_reference, case_ref=case_ref,
         caller=display_name, phone=phone, duration=duration, ext_id=ext_id,
         source_payload=_source_payload(agent, recording_key),
+        call_direction=call_direction,
     )
     return crm_status, crm_reference, activity_ref, suggestions

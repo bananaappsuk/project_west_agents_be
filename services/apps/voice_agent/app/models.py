@@ -28,6 +28,24 @@ def _id() -> str:
     return str(uuid.uuid4())
 
 
+#: The values `Recording.direction` may hold. Anything else is stored as NULL.
+DIRECTIONS = ("inbound", "outbound")
+
+
+def normalize_direction(value: object) -> str | None:
+    """'inbound' / 'outbound' from whatever the source or a form supplied.
+
+    RingCentral sends "Inbound" / "Outbound"; the upload form sends the
+    lowercase words. Anything else -- missing, blank, or a value we do not
+    recognise -- is None, which the UI shows as "direction unknown" rather than
+    guessing.
+    """
+    if not isinstance(value, str):
+        return None
+    word = value.strip().lower()
+    return word if word in DIRECTIONS else None
+
+
 class Recording(Base):
     __tablename__ = "recordings"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_id)
@@ -44,6 +62,14 @@ class Recording(Base):
     caller: Mapped[str] = mapped_column(String, default="")
     phone: Mapped[str] = mapped_column(String, default="")
     agent: Mapped[str] = mapped_column(String, default="")
+    #: Whether the call came in or went out: "inbound" | "outbound".
+    #:
+    #: RingCentral sends it on every call; it used to be read only to decide
+    #: which party is the caller and then dropped. NULL means not known -- an
+    #: upload where nobody chose, an S3-sourced call, or a call synced before
+    #: this column existed (see migrate_add_direction.sql and
+    #: backfill_call_direction.py).
+    direction: Mapped[str | None] = mapped_column(String, nullable=True)
     call_date: Mapped[str] = mapped_column(String, default="")   # YYYY-MM-DD (frontend renders as-is)
     #: When the call actually began, to the second.
     #:

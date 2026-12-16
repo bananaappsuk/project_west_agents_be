@@ -443,6 +443,9 @@ def build_handlers(*, session_factory=None):
             # call, not something to reason about from the transcript, and the
             # CRM wants it as `occurred_at`.
             call_started_at = getattr(recording, "call_started_at", None)
+            # And this: which way the call went, for the CRM's review item.
+            # Not in `payload` for the same reason -- see CALL_PAYLOAD_FIELDS.
+            direction = getattr(recording, "direction", None)
             persisted = _persisted_analysis(recording) if reuse else None
 
         if reuse:
@@ -502,6 +505,7 @@ def build_handlers(*, session_factory=None):
                 analysis,
                 recording_key=recording_key,
                 call_started_at=call_started_at,
+                direction=direction,
             )
 
         async with sessions() as session:

@@ -536,6 +536,9 @@ async def _run(count: int, sweep: bool, run_id: str) -> list[str]:
                 # readers on the old midnight approximation rather than
                 # inventing an hour.
                 call_started_at=_parse_started_at(m.get("started_at")),
+                # "inbound" / "outbound" from BT Cloud; None from sources that
+                # do not say (S3, demo), shown as "direction unknown".
+                direction=m.get("direction"),
                 transcript=m["transcript"], content_uri=m.get("content_uri"),
                 # Set by the archive hook in step 3.5; absent when archiving is
                 # off or the upload failed, which playback handles by falling

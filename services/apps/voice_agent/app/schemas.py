@@ -147,6 +147,9 @@ def serialize_recording(r: Recording) -> dict:
         "agent": r.agent,
         "date": r.call_date,
         "duration": r.duration,
+        # "inbound" | "outbound" | None (not known). getattr, like the other
+        # newer fields, so lightweight stand-ins without the column still work.
+        "direction": getattr(r, "direction", None),
         "category": r.category,
         "flags": list(r.flags or []),
         "route": r.route or "",

@@ -33,3 +33,7 @@ keys/
 *.key
 # Exchange PowerShell session dump (tenant data, not source)
 mail_output.txt
+
+# Local-only Claude Code notes. Not shared.
+CLAUDE.md
+CLAUDE.local.md

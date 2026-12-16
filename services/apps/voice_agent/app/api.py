@@ -40,7 +40,7 @@ from . import (
 from .config import settings
 from .db import get_session
 from .deps import require
-from .models import AgentRun, InternalNote, Notification, Recording
+from .models import AgentRun, InternalNote, Notification, Recording, normalize_direction
 from .schemas import (
     InternalNoteIn,
     RelabelIn,
@@ -277,6 +277,7 @@ async def upload_recording(
     file: UploadFile = File(...),
     save_audio: bool = Form(False),
     label: str | None = Form(None),
+    direction: str | None = Form(None),
     claims: dict = Depends(require(WRITE)),
     session: AsyncSession = Depends(get_session),
 ):
@@ -292,7 +293,18 @@ async def upload_recording(
     possible when the deployment reads its recordings from one.
 
     Unlike the sync pipeline, a failure here is reported rather than swallowed:
-    somebody ticked a box and is waiting to hear whether it worked."""
+    somebody ticked a box and is waiting to hear whether it worked.
+
+    `direction` is optional: "inbound" or "outbound" when the person uploading
+    knows, left out when they do not (stored as NULL, shown as unknown). It is
+    checked before transcription so a bad value costs nothing."""
+    call_direction = normalize_direction(direction)
+    if (direction or "").strip() and call_direction is None:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "direction must be 'inbound' or 'outbound', or left out",
+        )
+
     audio = await file.read()
     content_type = file.content_type or "audio/mpeg"
     transcript, segments = await run_in_threadpool(transcribe.transcribe_detailed, audio, content_type)
@@ -347,6 +359,7 @@ async def upload_recording(
         ext_id=ext_id, source_type=source_type,
         label=(label or "").strip() or None,
         caller=caller, phone="", agent="Uploaded",
+        direction=call_direction,
         call_date=date.today().isoformat(), duration="",
         transcript=transcript or "(no transcript available)",
         audio_key=audio_key,
