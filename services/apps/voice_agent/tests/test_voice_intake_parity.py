@@ -263,7 +263,32 @@ async def test_the_call_payload_is_built_from_the_same_seven_fields(crm, analyse
     await orch.run_to_completion(run.id, principal=SYSTEM_PRINCIPAL)
 
     assert len(analysed.seen) == 1
-    assert analysed.seen[0] == {f: RECORDING_FIELDS[f] for f in CALL_PAYLOAD_FIELDS}
+    # Plus the direction, given to the model alone. The stand-in row has none,
+    # which is a call whose direction is not known: sent as empty.
+    assert analysed.seen[0] == {
+        **{f: RECORDING_FIELDS[f] for f in CALL_PAYLOAD_FIELDS},
+        "direction": "",
+    }
+
+
+@pytest.mark.parametrize("direction", ["outbound", "inbound"])
+async def test_the_model_is_told_which_way_the_call_went(crm, analysed, direction):
+    """An outgoing call was summarised as the other party ringing Project West,
+    because the model was never told the direction. It is now -- and only the
+    model: the CRM's requests are checked against the pipeline's by the parity
+    test above, which does not carry it."""
+    rows = {REC_ID: _Recording(REC_ID, **RECORDING_FIELDS, direction=direction)}
+    orch, _ = _harness(rows)
+    run = await orch.start(definition=INTAKE, subject_ref=REC_ID,
+                           principal=SYSTEM_PRINCIPAL, idempotency_key=REC_ID)
+    run = await orch.run_to_completion(run.id, principal=SYSTEM_PRINCIPAL)
+
+    assert run.state is WorkflowState.SUCCEEDED, run.last_error
+    assert len(analysed.seen) == 1
+    assert analysed.seen[0] == {
+        **{f: RECORDING_FIELDS[f] for f in CALL_PAYLOAD_FIELDS},
+        "direction": direction,
+    }
 
 
 async def test_the_recording_is_persisted_exactly_as_the_pipeline_persists_it(crm, analysed):

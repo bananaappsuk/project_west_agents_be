@@ -466,7 +466,8 @@ class CallAnalysis(CrmFields, CallerIdentity):
     summary: str = Field(
         description=(
             "What happened on the call, in as many sentences as it genuinely "
-            "takes (typically 2-5): who rang and about whom, what they asked, "
+            "takes (typically 2-5): who called whom, as the call's direction "
+            "says, and about whom, what they asked, "
             "what they were told, anything agreed, and anything left "
             "outstanding. Do not pad a short call to reach a length."
         )
@@ -877,6 +878,27 @@ def _tidy_schedule(result: CallAnalysis, call: dict | None = None) -> None:
         result.preferred_start_at = ""
 
 
+def _direction_line(call: dict | None) -> str:
+    """Which way the call went, as a line for the call prompt.
+
+    The voice agent sends `direction` as the phone system recorded it:
+    "inbound", "outbound", or empty when not known (an upload where nobody
+    chose, an S3 call, a call stored before direction was kept). Spelled out
+    in words rather than passed as a bare code, because who rang whom is the
+    thing the summary got wrong: every call used to be described as the other
+    party ringing Project West, outgoing ones included.
+
+    Unknown is said as unknown rather than left out, so the model is not left
+    to fall back on assuming the call was incoming.
+    """
+    value = str((call or {}).get("direction") or "").strip().lower()
+    if value == "outbound":
+        return "Direction: Outgoing — Project West rang the other party; they did not ring Project West.\n"
+    if value == "inbound":
+        return "Direction: Incoming — the other party rang Project West.\n"
+    return "Direction: not known — tell from the transcript who rang whom.\n"
+
+
 def _analyze_call_llm(call: dict) -> CallAnalysis:
     from langchain_core.messages import HumanMessage, SystemMessage
     from langchain_openai import ChatOpenAI
@@ -884,7 +906,7 @@ def _analyze_call_llm(call: dict) -> CallAnalysis:
     llm = ChatOpenAI(model=settings.openai_model, api_key=settings.openai_api_key)
     analyzer = llm.with_structured_output(CallAnalysis)
     system = (
-        "You triage recorded inbound phone calls for Project West, a UK family-services "
+        "You triage recorded phone calls, incoming and outgoing, for Project West, a UK family-services "
         "organisation (supervised family time, referrals, safeguarding). Give a "
         "summary, a priority (High/Medium/Low), a safeguarding/escalation risk "
         "(High/Medium/Low), the caller sentiment (Positive/Neutral/Negative), whether a "
@@ -893,11 +915,19 @@ def _analyze_call_llm(call: dict) -> CallAnalysis:
         "The `summary` is read by a coordinator who will not listen to the "
         "recording, so it has to carry the call rather than label it. Cover, "
         "in whatever order reads naturally:\n"
-        "- who rang, and who they are ringing about;\n"
+        "- who called whom, and who the call is about;\n"
         "- what they asked for or raised;\n"
         "- what they were told, including anything they were asked to do;\n"
         "- anything agreed, and who is to act on it;\n"
         "- anything left unresolved or awaiting someone else.\n"
+        "Which way the call went is given above the transcript, from the phone "
+        "system, and is a fact, not something to work out. On an outgoing call "
+        "Project West rang the other party, so say so — for example \"Project "
+        "West called Jane about...\" — and never write that the other party "
+        "contacted, rang or called Project West. On an incoming call the other "
+        "party rang Project West. Where the direction is not known, tell who "
+        "rang whom from what was said, and do not assume the call was "
+        "incoming.\n"
         "Usually 2-5 sentences. Let a genuinely simple call be short — padding "
         "a one-minute call to five sentences buries the point as surely as "
         "compressing a ten-minute one. Write continuous prose, not headings or "
@@ -987,6 +1017,7 @@ def _analyze_call_llm(call: dict) -> CallAnalysis:
     when = f"Call made on: {_written_day(day)}\n" if day else ""
     human = (
         f"Caller: {call.get('caller')} ({call.get('phone')})\n"
+        f"{_direction_line(call)}"
         f"{when}"
         f"Handled by: {call.get('agent')}\nDuration: {call.get('duration')}\n\n"
         f"Transcript excerpt:\n{call.get('transcript')}"

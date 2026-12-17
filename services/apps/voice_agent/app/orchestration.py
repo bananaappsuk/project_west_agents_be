@@ -443,8 +443,10 @@ def build_handlers(*, session_factory=None):
             # call, not something to reason about from the transcript, and the
             # CRM wants it as `occurred_at`.
             call_started_at = getattr(recording, "call_started_at", None)
-            # And this: which way the call went, for the CRM's review item.
-            # Not in `payload` for the same reason -- see CALL_PAYLOAD_FIELDS.
+            # And this: which way the call went. Kept out of `payload`, which
+            # is also what `crm_sync` builds the CRM's requests from, so those
+            # stay exactly as they were. It is given to the model separately
+            # below, and to the CRM's review item by `after_call_analysis`.
             direction = getattr(recording, "direction", None)
             persisted = _persisted_analysis(recording) if reuse else None
 
@@ -477,7 +479,12 @@ def build_handlers(*, session_factory=None):
             ))
 
         try:
-            result = await agent_client.analyze_call(payload)
+            # The model is told which way the call went, so an outgoing call
+            # is not summarised as the other party ringing Project West. Added
+            # to a copy: `payload` itself goes on to `crm_sync` unchanged.
+            result = await agent_client.analyze_call(
+                {**payload, "direction": direction or ""}
+            )
         except Exception as exc:  # noqa: BLE001
             # Transport or upstream failure: retryable, and the engine's backoff
             # decides when. The message is the exception type only -- an upstream
