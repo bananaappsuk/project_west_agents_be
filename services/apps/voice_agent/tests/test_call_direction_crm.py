@@ -78,9 +78,12 @@ async def test_a_change_request_and_a_referral_are_sent_unchanged(crm):  # noqa:
     assert "call_direction" not in crm.body("referral")
 
 
-async def test_the_direction_is_not_sent_to_the_model():
-    """`recording_payload` is what goes to the model; the direction must be
-    passed beside it, never inside it."""
+async def test_the_direction_is_not_in_the_crm_payload_fields():
+    """`recording_payload` is what `crm_sync` builds the CRM's requests from,
+    so the direction is passed beside it, never inside it, and those requests
+    are unchanged. The model is given the direction on a copy of the payload
+    instead -- see `test_the_model_is_told_which_way_the_call_went` in
+    test_voice_intake_parity.py."""
     from app.orchestration import CALL_PAYLOAD_FIELDS
 
     assert "direction" not in CALL_PAYLOAD_FIELDS

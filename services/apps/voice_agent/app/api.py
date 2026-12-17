@@ -436,6 +436,9 @@ async def upload_recording(
     try:
         res = await agent_client.analyze_call({
             "caller": caller, "phone": "", "agent": "Uploaded", "duration": "", "transcript": transcript,
+            # Which way the call went, when the person uploading said; empty
+            # when they did not, which the model is told is not known.
+            "direction": call_direction or "",
         })
         a = res.get("analysis") or {}
         analysis_status = "done"
