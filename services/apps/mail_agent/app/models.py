@@ -114,6 +114,30 @@ class Email(Base):
     # `voice_agent.models.Recording.crm_case` field for field, deliberately: the
     # two agents feed one review queue and one screen vocabulary.
     crm_case: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # What either side said they would do in this email, as a list:
+    #
+    #   [{"what": "...", "owner": "US"|"THEM"|"UNCLEAR", "owner_name": "...",
+    #     "due": "YYYY-MM-DD"|"", "quote": "..."}]
+    #
+    # Mirrors `voice_agent.models.Recording.commitments` field for field, for
+    # the same reason `crm_case` above mirrors its twin: the two agents feed one
+    # review queue, and a coordinator reading a promise made on a call and one
+    # made in an email must be shown the same thing.
+    #
+    # This agent stores no `extracted` column -- `crm_sync.identity_of` here
+    # serves only the CRM payload -- so unlike voice there was nothing to add a
+    # key to, and nothing to keep it out of. It is its own column on both sides
+    # regardless: a commitment is not an identifier, and the identity payload is
+    # what the CRM matches a case on.
+    #
+    # `quote` is the words the promise came from, and the only way a reader can
+    # tell a real undertaking from a model's inference about one. See
+    # `_tidy_commitments` in the agent factory, which drops any entry whose
+    # quote it cannot find in the message.
+    #
+    # NULL means an email analysed before this existed. `[]` means analysed and
+    # nothing was promised, the ordinary answer for most mail.
+    commitments: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     # ── Project West mailbox identity and receiving-address evidence ──────────
     # THE authorization key. Every read filters on it; set at insert and never
     # written again (see the immutability trigger in migrate_pw_mailbox_model.sql).

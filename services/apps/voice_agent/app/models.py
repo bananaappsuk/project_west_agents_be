@@ -152,6 +152,36 @@ class Recording(Base):
     # NOT serialised into workflow output -- `orchestration.safe_output` is a
     # whitelist, and a child's name must not reach the run audit trail.
     extracted: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # What either side said they would do on this call, as a list:
+    #
+    #   [{"what": "...", "owner": "US"|"THEM"|"UNCLEAR", "owner_name": "...",
+    #     "due": "YYYY-MM-DD"|"", "quote": "..."}]
+    #
+    # A separate column from `extracted` rather than another key inside it, and
+    # the separation is load-bearing. `extracted` is written from
+    # `crm_sync.identity_of`, which is also the identity payload the CRM matches
+    # a case on; a commitment is not an identifier and must not arrive there as
+    # one. Keeping them apart means neither can be widened into the other by
+    # accident.
+    #
+    # JSON for the same reason as `extracted`: evidence, not record. Nothing
+    # queries or joins on it yet. When the daily review does -- it is the point
+    # of extracting these -- what it will need is an open-obligation index, and
+    # whether that lives here or in the CRM's own work items is an open question
+    # with the CRM team (see CASE_MANAGEMENT_DEFERRED_AND_BLOCKERS.md). A column
+    # that nothing joins on is the cheapest thing to move when that is settled.
+    #
+    # `quote` is carried for every entry and is not decoration: it is the words
+    # the promise came from, and the only way a reader can tell a real
+    # undertaking from a model's inference about one. See `_tidy_commitments`
+    # in the agent factory, which drops any entry whose quote it cannot find.
+    #
+    # NULL means a call analysed before this existed. `[]` means analysed and
+    # nothing was promised, which is the ordinary answer for most calls.
+    #
+    # NOT serialised into workflow output, exactly as `extracted` is not: a
+    # commitment quotes what was said, so it carries the same names.
+    commitments: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     # CRM intake (pw-crm-be) outcome for this call's detected intent, if any.
     # none|pending_approval|sent|rejected|skipped|failed
     #   pending_approval -- the CRM is holding it for a coordinator

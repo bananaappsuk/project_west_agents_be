@@ -87,3 +87,34 @@ async def put_internal_note(payload: dict) -> dict:
         )
         resp.raise_for_status()
         return resp.json()
+
+
+async def submit_proposal(payload: dict) -> dict:
+    """POST /intake/proposal — put something to a coordinator to decide.
+
+    The only endpoint on this client that creates nothing. The other five
+    record what happened; this one records what we are *unsure* about, and
+    the CRM answers it in those terms: "Put to the team for a decision.
+    Nothing has been changed."
+
+    Three refusals are built into the CRM's schema rather than trusted to us,
+    and they are the reason this is safe to call from an agent at all:
+
+      * `proposed_by` is set from the authenticated client id and there is no
+        field in the request to override it, so a proposal cannot be signed in
+        another system's name;
+      * there is no status field, so one cannot arrive already accepted;
+      * deciding and recording an outcome live on `/proposals` behind a staff
+        token, which a client id and key cannot produce.
+
+    Returns `{id, kind, status, proposed_by, message}`. `status` is always
+    AWAITING_DECISION -- anything else means the contract moved underneath us.
+    """
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(
+            f"{settings.crm_base_url}/intake/proposal",
+            json=payload,
+            headers=_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
