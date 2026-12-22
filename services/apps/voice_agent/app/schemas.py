@@ -91,6 +91,44 @@ def _extracted(r: Recording) -> dict:
     return out
 
 
+#: What is kept from one commitment when it is served to the UI, and the order
+#: it is served in. A whitelist, like `_EXTRACTED_KEYS` above and for the same
+#: reason -- except that this column is written by `commitments.commitments_of`,
+#: which already whitelists on the way in. Both, deliberately: a column written
+#: by one version of this service is read by the next, and a row stored before a
+#: key was added or after one was removed still has to serialise.
+_COMMITMENT_KEYS = ("what", "owner", "owner_name", "due", "quote")
+
+
+def _commitments(r: Recording) -> list[dict]:
+    """The commitments on this recording, in a fixed key order.
+
+    `[]` for a call analysed before the column existed, for one where nothing
+    was promised, and for a row whose column holds something unexpected -- all
+    three mean the same to a reader: there is nothing to show. Never raises; a
+    malformed value costs the panel, not the page.
+
+    `quote` is served with every entry. The UI is free to show it folded away,
+    but it is not optional in the payload: a promise shown without the words it
+    rests on is indistinguishable from one the model inferred, and a coordinator
+    deciding whether to chase somebody needs to be able to tell those apart.
+    """
+    raw = getattr(r, "commitments", None)
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        what = str(item.get("what") or "").strip()
+        if not what:
+            continue
+        out.append({
+            key: str(item.get(key) or "").strip() for key in _COMMITMENT_KEYS
+        })
+    return out
+
+
 #: What is kept from a `crm_case` entry when it is served to the UI. A
 #: whitelist, like `_EXTRACTED_KEYS`: the CRM owns the shape of what it sends
 #: and a field it adds later must not start appearing on screen without anyone
@@ -187,6 +225,11 @@ def serialize_recording(r: Recording) -> dict:
         # (not {}) when nothing was identified or the call predates extraction,
         # so the UI can show the panel only when there is something in it.
         **({"extracted": extracted} if (extracted := _extracted(r)) else {}),
+        # What either side said they would do, each with the words it came from.
+        # Absent (not []) when nothing was promised or the call predates the
+        # column, so the UI shows the panel only when there is something in it --
+        # same rule as `extracted` above.
+        **({"commitments": cmts} if (cmts := _commitments(r)) else {}),
         # Which case the CRM thinks (status "suggested") or a coordinator has
         # confirmed (status "confirmed") this call belongs to. Absent when the
         # CRM has offered neither, so the UI shows the panel only when there is

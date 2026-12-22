@@ -292,13 +292,17 @@ def audit_sink() -> FanOutAuditSink:
 # One step, not three, and the reason is a hard constraint rather than a
 # preference.
 #
-# `crm_sync.after_call_analysis` reads thirteen keys off the analysis dict:
-# case_ref, child_lives_with, children, help_needed, intent, meeting_reference,
-# preferred_start_at, referrer_name, referrer_type, relationship_to_child,
-# requesting_adult_name, service_requested, summary. Only `intent` and `summary`
-# are persisted on the `Recording` row. The other eleven -- which include a
-# child's name, who that child lives with, and the requesting adult's name --
-# exist nowhere but the live analysis dict.
+# `crm_sync.after_call_analysis` reads fourteen keys off the analysis dict:
+# case_ref, child_lives_with, children, commitments, help_needed, intent,
+# meeting_reference, preferred_start_at, referrer_name, referrer_type,
+# relationship_to_child, requesting_adult_name, service_requested, summary.
+# Only `intent` and `summary` are persisted on the `Recording` row. The other
+# twelve -- which include a child's name, who that child lives with, and the
+# requesting adult's name -- exist nowhere but the live analysis dict.
+#
+# `commitments` was the fourteenth and strengthens the argument rather than
+# complicating it: every commitment carries a verbatim `quote` from the call,
+# which is the most directly disclosing content the analysis produces.
 #
 # A workflow hands a value from one step to the next through `StepResult` output,
 # and the engine persists that output in `workflow_steps.output` and mirrors it
@@ -314,7 +318,7 @@ def audit_sink() -> FanOutAuditSink:
 # of the run, not of how finely it is sliced.
 #
 # This supersedes the readiness plan's three-step sketch, which was written
-# before the thirteen keys were traced.
+# before those keys were traced.
 
 INTAKE = "voice.intake"
 INTAKE_SHADOW = "voice.intake.shadow"
@@ -409,7 +413,7 @@ def build_handlers(*, session_factory=None):
     """
     from platform_orchestration import HandlerRegistry, StepResult
 
-    from . import agent_client, crm_sync
+    from . import agent_client, commitments, crm_sync
 
     sessions = session_factory or SessionLocal
     handlers = HandlerRegistry()
@@ -536,6 +540,16 @@ def build_handlers(*, session_factory=None):
             # because `safe_output` is a whitelist and a child's name has no
             # business in the run audit trail. See `extracted` on models.py.
             recording.extracted = crm_sync.identity_of(analysis)
+            # What either side said they would do. Written to the row and
+            # nowhere else, for the same reason as `extracted` above: a
+            # commitment quotes what was said, so it carries the same names and
+            # has the same business staying out of the run audit trail.
+            #
+            # Not routed through `crm_sync`: a commitment is not an identifier,
+            # and nothing about it is submitted anywhere yet. Recording it is
+            # the whole of this step -- what a coordinator is shown, and what
+            # the daily review reads, each come later.
+            recording.commitments = commitments.commitments_of(analysis)
             if submit:
                 recording.crm_status = crm_status
                 recording.crm_reference = crm_reference
@@ -609,7 +623,7 @@ def build_definitions(handlers):
         (INTAKE_RECORDED, False, True),
     ):
         # Enforced rather than trusted: a definition that reuses the persisted
-        # analysis cannot submit, because eleven of the thirteen keys
+        # analysis cannot submit, because twelve of the fourteen keys
         # `after_call_analysis` reads are never persisted. A pairing of
         # reuse+submit would send a referral with a child missing from it.
         if reuse and submit:

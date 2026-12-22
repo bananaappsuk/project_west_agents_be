@@ -28,6 +28,7 @@ from sqlalchemy import update as sa_update
 
 from . import (
     agent_client,
+    commitments,
     crm_sync,
     crypto,
     graph_client,
@@ -337,6 +338,11 @@ async def analyze_and_persist(
                     if e.priority == "High":
                         high += 1
                     e.intent = a.get("intent") or "NONE"
+                    # What either side said they would do. Recorded and nothing
+                    # more: a commitment is not an identifier, so it is not
+                    # routed through `crm_sync`, and nothing is submitted
+                    # anywhere from it yet. See `commitments.py`.
+                    e.commitments = commitments.commitments_of(a)
                     (
                         e.crm_status,
                         e.crm_reference,
