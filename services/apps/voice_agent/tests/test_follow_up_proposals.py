@@ -234,8 +234,12 @@ async def test_the_proposals_reach_the_crm(crm):  # noqa: F811
     await crm_sync.after_call_analysis(
         CALL, analysis(intent="CASE_COMMUNICATION", commitments=[commitment()])
     )
-    [sent] = crm.bodies("proposal")
-    assert sent["kind"] == "CALL_FOLLOW_UP"
+    # Selected by kind rather than taken as the only one. This call is a
+    # CASE_COMMUNICATION the CRM matched nothing for, so it now also raises a
+    # CASE_MATCH asking which case it belongs to -- see
+    # `test_case_match_proposals`. Both are correct and they are different
+    # questions; this test is about the follow-up.
+    [sent] = [p for p in crm.bodies("proposal") if p["kind"] == "CALL_FOLLOW_UP"]
     assert sent["activity_ref"] == "PW-A-0001"
 
 

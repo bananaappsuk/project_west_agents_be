@@ -33,6 +33,7 @@ from . import (
     crypto,
     graph_client,
     mail_client,
+    proposal_log,
     restriction,
     sendgrid_client,
 )
@@ -247,6 +248,18 @@ async def analyze_and_persist(
                     )
                 )).all()
             )
+            # Which proposal kinds each of these rows has already had raised.
+            # Read here, with the restricted ids and for the same reason, and
+            # read at all because POST /intake/proposal does not deduplicate:
+            # without it, re-running the backlog asks every unresolved
+            # question again. See app/proposal_log.py.
+            raised_by_id = dict(
+                (await s.execute(
+                    select(Email.id, Email.proposals_raised).where(
+                        Email.id.in_([eid for eid, _ in rows])
+                    )
+                )).all()
+            )
 
         async def maybe_send(email_id: str, a: dict, auto_sendable: bool, ok: bool) -> tuple[str, dict, bool, bool]:
             if not (ok and auto_reply_enabled and auto_sendable and a.get("needs_reply")):
@@ -294,20 +307,28 @@ async def analyze_and_persist(
         # already finished processing.
         async def do_crm(
             email_id: str, a: dict, ok: bool
-        ) -> tuple[str, str, str | None, str | None, list[dict]]:
+        ) -> tuple[str, str, str | None, str | None, list[dict], list[str]]:
             if not ok:
-                return email_id, "none", None, None, []
+                return email_id, "none", None, None, [], []
+            # Collected per email rather than shared, because these run
+            # concurrently: a list appended to from several of them at once
+            # would record the right number of proposals against the wrong
+            # rows, which is worse than not recording them at all.
+            raised_now: list[str] = []
             async with sem:
                 status, ref, activity_ref, suggestions = await crm_sync.after_email_analysis(
-                    payload_by_id[email_id], a, (attachments_by_id or {}).get(email_id)
+                    payload_by_id[email_id], a, (attachments_by_id or {}).get(email_id),
+                    already_raised=raised_by_id.get(email_id),
+                    on_raised=raised_now.append,
                 )
-                return email_id, status, ref, activity_ref, suggestions
+                return email_id, status, ref, activity_ref, suggestions, raised_now
 
         crm_results = await asyncio.gather(*(do_crm(eid, a, ok) for eid, a, ok, _sent in sent_results))
         crm_by_id = {
             eid: (status, ref, activity_ref, suggestions)
-            for eid, status, ref, activity_ref, suggestions in crm_results
+            for eid, status, ref, activity_ref, suggestions, _raised in crm_results
         }
+        raised_now_by_id = {eid: raised for eid, *_rest, raised in crm_results}
 
         high = 0
         async with SessionLocal() as s:
@@ -358,6 +379,14 @@ async def analyze_and_persist(
                     _suggested = crm_sync.suggested_case(_suggestions)
                     if _suggested and (e.crm_case or {}).get("status") != "confirmed":
                         e.crm_case = _suggested
+                    # What was actually raised this run, so the next analysis
+                    # of this email does not raise it again. Only kinds that
+                    # reached the CRM are here: a refused proposal is left
+                    # unmarked on purpose, so it is retried rather than lost.
+                    for _kind in raised_now_by_id.get(email_id) or []:
+                        e.proposals_raised = proposal_log.with_raised(
+                            e.proposals_raised, _kind
+                        )
 
                     suggested_reply = a.get("suggested_reply", "") or ""
                     if not e.needs_reply:
