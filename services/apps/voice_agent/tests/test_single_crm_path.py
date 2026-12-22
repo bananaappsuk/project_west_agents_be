@@ -34,6 +34,12 @@ CLIENT_FUNCTIONS = {
     "submit_communication",
     "submit_change_request",
     "submit_activity",
+    # Creates nothing in the CRM, and still belongs here. A module that raised
+    # its own proposals would be deciding what a coordinator is asked to
+    # approve without going through the one place that knows what was already
+    # submitted for this call -- which is how the queue fills with follow-ups
+    # for a contact that never reached the CRM at all.
+    "submit_proposal",
 }
 
 

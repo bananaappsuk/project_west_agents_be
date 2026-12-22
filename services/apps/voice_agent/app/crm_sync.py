@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
-from . import crm_client
+from . import commitments, crm_client
 from .config import settings
 
 log = logging.getLogger("voice_agent.crm_sync")
@@ -385,6 +385,130 @@ async def _log_activity(*, occurred_at: str, summary: str, outcome: str,
         return None
 
 
+#: What an agent may put to a coordinator, in the CRM's own spelling.
+#:
+#: The CRM's `MACHINE_PROPOSAL_KINDS` permits three kinds from a machine
+#: client, and this is the one that fits a promise made on a call. It was
+#: declared there before anything produced one: the enum member existed, the
+#: queue lane existed, and no agent had ever raised one.
+FOLLOW_UP_KIND = "CALL_FOLLOW_UP"
+
+#: The CRM caps a proposal summary at 255 characters and refuses a longer one
+#: with a 422. `commitments` already bounds `what` to 200, so this is a second
+#: belt rather than the only one -- but trimming here means a long promise
+#: reaches a coordinator as a readable row instead of not reaching them.
+_SUMMARY_MAX = 255
+
+#: Said when no date could be resolved from the words.
+#:
+#: This is the measured weakness of commitment extraction showing itself
+#: honestly rather than being papered over. A date the model could not read is
+#: left blank by `_tidy_commitments` on purpose -- blank is recoverable, wrong
+#: is not -- and the person who can actually supply it is the coordinator
+#: reading this proposal. They can only do that if they are told.
+_NO_DUE_DATE = (
+    "No due date could be read from what was said, so this one has none. "
+    "Set a date when accepting if the promise had a deadline."
+)
+
+
+def follow_up_proposals(analysis: dict, *, activity_ref: str | None) -> list[dict]:
+    """One proposal per promise *we* made on this call, ready to POST.
+
+    Pure, and separate from the sending for the usual reason: what we ask a
+    coordinator to decide is worth testing without a CRM in the room.
+
+    **Only commitments owned by US.** `open_commitments` filters to those, and
+    the filter is the whole point rather than a tidy-up. A parent saying they
+    will send a letter is worth recording and worth a coordinator seeing, but
+    it is not work this centre can assign to anybody, and a task queue that
+    fills with other people's promises stops being a list of what we owe.
+
+    **One proposal per commitment, never one carrying several.** A proposal is
+    a decision and a task is a unit of work, and keeping them one-to-one is
+    what lets a coordinator accept the two follow-ups that are real and reject
+    the one the model misread. Batched, that choice does not exist.
+
+    **No `case_ref`, ever, even when the analysis produced one.** The agent
+    cannot search the CRM, so any reference it holds came out of what someone
+    said, and `/intake/proposal` answers an unknown or restricted reference
+    with a 404 that would lose the whole proposal. `activity_ref` is the CRM's
+    own identifier for this contact, issued by the CRM seconds earlier, so it
+    cannot fail to resolve -- and the CRM is in a better position to say which
+    case the activity belongs to than we are. Proposing a case we guessed is
+    exactly what this mechanism exists to stop.
+
+    **No confidence score.** We have no calibrated number for "did they really
+    promise this", and the CRM is explicit that a proposal without one is a
+    proposal from something that should not invent one. What we do know --
+    that a due date failed to resolve -- goes in `uncertainty_note`, where a
+    coordinator will read it, rather than being compressed into a percentage.
+
+    Returns `[]` when there is nothing to propose, which is the ordinary
+    answer for most calls, and when `activity_ref` is missing: a proposal with
+    nothing to anchor it to is a queue row nobody can trace back.
+    """
+    if not activity_ref:
+        return []
+
+    out: list[dict] = []
+    for c in commitments.open_commitments(commitments.commitments_of(analysis)):
+        what = (c.get("what") or "").strip()
+        quote = (c.get("quote") or "").strip()
+        if not what or not quote:
+            continue
+
+        who = (c.get("owner_name") or "").strip()
+        detail = f'Said on the call: "{quote}"'
+        if who:
+            detail = f"{detail}\n\nAttributed to {who}."
+
+        out.append({
+            "kind": FOLLOW_UP_KIND,
+            # One line a coordinator can act on without opening anything,
+            # which is what the CRM's own comment asks this field for.
+            "summary": (what[0].upper() + what[1:])[:_SUMMARY_MAX],
+            "detail": detail,
+            # The substance the CRM needs to build the task from, under one
+            # key so the shape it reads is stated rather than guessed at.
+            "options": {"commitment": {
+                "what": what,
+                "owner": c.get("owner") or "",
+                "owner_name": who,
+                "due": c.get("due") or "",
+                "quote": quote,
+            }},
+            "uncertainty_note": None if c.get("due") else _NO_DUE_DATE,
+            "activity_ref": activity_ref,
+        })
+    return out
+
+
+async def _propose_follow_ups(payloads: list[dict], *, ext_id: str) -> int:
+    """POST each proposal — best-effort, never raises. Returns how many landed.
+
+    Modelled on `_log_activity` rather than on the submission path, and for
+    the same reason: this runs after the contact has already been filed, so a
+    CRM that is down or a proposal the CRM refuses must not turn a call that
+    was recorded successfully into a failed one. The promise is still stored
+    on our side and still visible on our own screen; what is lost is the queue
+    row, and that is recoverable by re-analysing.
+
+    Each is sent on its own. One refusal costs one proposal, not the rest.
+    """
+    sent = 0
+    for payload in payloads:
+        try:
+            await crm_client.submit_proposal(payload)
+            sent += 1
+        except Exception as exc:
+            log.warning(
+                "follow-up proposal FAILED: recording ext_id=%s summary=%r: %s",
+                ext_id, payload.get("summary"), exc,
+            )
+    return sent
+
+
 async def after_call_analysis(
     recording_payload: dict,
     analysis: dict,
@@ -626,4 +750,15 @@ async def after_call_analysis(
         source_payload=_source_payload(agent, recording_key),
         call_direction=call_direction,
     )
+
+    # Last, and deliberately after the activity log rather than beside the
+    # submission. A proposal is anchored to `activity_ref`, so it cannot be
+    # raised before there is one; and because it changes nothing in the CRM,
+    # failing to raise it must not change what this call reports about the
+    # submission that did happen. `crm_status` is already settled above and
+    # nothing below touches it.
+    await _propose_follow_ups(
+        follow_up_proposals(analysis, activity_ref=activity_ref), ext_id=ext_id
+    )
+
     return crm_status, crm_reference, activity_ref, suggestions
