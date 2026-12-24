@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import orchestration
+from . import agent_client, orchestration
 from .config import settings
 from .db import SessionLocal, get_session
 from .deps import require
@@ -28,7 +28,14 @@ from .models import (
     STATE_REQUESTED,
     ReportDraft,
 )
-from .schemas import DraftRead, DraftRequest
+from .schemas import (
+    DraftRead,
+    DraftRequest,
+    NotesFill,
+    NotesRequest,
+    QualityCheckRequest,
+    QualityCheckResult,
+)
 
 log = logging.getLogger("report_agent.api")
 
@@ -199,6 +206,88 @@ async def create_draft_for_crm(
         session,
         {"sub": "crm", "scope": SCOPE_DRAFT},
     )
+
+
+@router.post("/fill-from-notes", response_model=NotesFill)
+async def fill_from_notes_for_crm(
+    payload: NotesRequest,
+    x_request_secret: str = Header(default=""),
+) -> NotesFill:
+    """Sort a supervisor's notes into the report's boxes, for the CRM.
+
+    Answers with text for each box and writes nothing: not to the CRM, and not
+    to this service's own database. The CRM shows the answer in the form's
+    empty boxes and the supervisor decides what is saved, so the record stays
+    the supervisor's (architecture row 13).
+
+    The same shared-secret door as `/drafts/from-crm`, and it fails closed the
+    same way: an unset secret refuses everything, because this spends model
+    budget.
+    """
+    expected = settings.crm_request_secret
+    if not expected or not _secret_matches(x_request_secret, expected):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bad request secret")
+
+    try:
+        answer = await agent_client.fill_from_notes(payload.notes, payload.report_type)
+        filled = NotesFill.model_validate(
+            {k: v for k, v in answer.items() if k in NotesFill.model_fields and isinstance(v, str)}
+        )
+    except Exception as exc:  # noqa: BLE001
+        # The kind of failure only: the error text can carry the factory URL,
+        # and nothing here logs the notes.
+        log.warning("filling from notes failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            "The notes could not be read by the drafting model.",
+        ) from None
+    log.info(
+        "filled from notes: %d of %d boxes have text",
+        sum(1 for v in filled.model_dump().values() if v.strip()),
+        len(NotesFill.model_fields),
+    )
+    return filled
+
+
+@router.post("/quality-check", response_model=QualityCheckResult)
+async def quality_check_for_crm(
+    payload: QualityCheckRequest,
+    x_request_secret: str = Header(default=""),
+) -> QualityCheckResult:
+    """The supervisor's AI quality check of a report, for the CRM.
+
+    Answers with a checklist -- each check pass, not applicable or issue -- and
+    writes nothing: not to the CRM, and not to this service's own database.
+    The supervisor reads the findings and corrects the report themselves, so
+    the record stays theirs (architecture row 13). It decides nothing either:
+    no approval, no submission. Named "quality-check" because this router may
+    carry no path naming a decision (`test_the_router_declares_no_decision_route`).
+
+    The same shared-secret door as `/fill-from-notes`, failing closed the same
+    way: an unset secret refuses everything, because this spends model budget.
+    """
+    expected = settings.crm_request_secret
+    if not expected or not _secret_matches(x_request_secret, expected):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bad request secret")
+
+    try:
+        answer = await agent_client.check_quality(payload.model_dump())
+        result = QualityCheckResult.model_validate(answer)
+    except Exception as exc:  # noqa: BLE001
+        # The kind of failure only: the error text can carry the factory URL,
+        # and nothing here logs the report.
+        log.warning("quality check failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            "The report could not be checked by the QA model.",
+        ) from None
+    log.info(
+        "quality check: checked=%s, %d check(s), %d issue(s)",
+        result.checked,
+        len(result.checks),
+        result.issues,
+    )
+    return result
 
 
 @router.post("/drafts/{draft_id}/deliver", response_model=DraftRead)

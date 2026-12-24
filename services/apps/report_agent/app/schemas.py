@@ -14,6 +14,7 @@ not merely refused to the agent: the agent never learns it exists.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -71,6 +72,50 @@ class DraftRequest(BaseModel):
     revision_of: str | None = Field(default=None, max_length=64)
 
 
+class NotesRequest(BaseModel):
+    """A supervisor's own notes, to be sorted into the report's boxes.
+
+    Text only: the CRM reads the uploaded file and keeps it. Nothing here is
+    stored by this service.
+    """
+
+    notes: str = Field(min_length=1, max_length=50000)
+    #: The CRM's report type. `NON_ATTENDANCE` has no activities or departure.
+    report_type: str | None = Field(default=None, max_length=40)
+
+
+class NotesFill(BaseModel):
+    """Text for each of the report's boxes; empty where the notes say nothing.
+
+    A suggestion. The CRM shows it in the form's empty boxes and nothing is
+    saved until the supervisor presses Save.
+    """
+
+    consultation_notes: str = ""
+    arrival_summary: str = ""
+    observations: str = ""
+    activities: str = ""
+    departure_summary: str = ""
+    concerns_raised: str = ""
+    actions_required: str = ""
+    recommendations: str = ""
+    # The centre's "Record of Family Time session" template headings, named
+    # after the CRM's report columns.
+    timekeeping: str = ""
+    handover: str = ""
+    visual_check: str = ""
+    observation_of_initial_interaction: str = ""
+    stimulation: str = ""
+    emotional_warmth: str = ""
+    ensuring_safety: str = ""
+    guidance_and_boundaries: str = ""
+    basic_care: str = ""
+    food_provision: str = ""
+    parents_presentation_and_attitude: str = ""
+    challenges_resolution: str = ""
+    summary_any_changes_needed_or_recommended_observation: str = ""
+
+
 class GapRead(BaseModel):
     kind: str
     detail: str
@@ -97,3 +142,112 @@ class DraftRead(BaseModel):
     created_at: datetime | None = None
     drafted_at: datetime | None = None
     delivered_at: datetime | None = None
+
+
+# ── the supervisor's AI quality check ────────────────────────────────────────
+#
+# The CRM hands over the report as it is saved, the supervisor's original notes
+# if any were uploaded, and the session record; the answer is a checklist. Like
+# `NotesRequest`, the material is given, never fetched, and nothing is stored.
+
+#: One report box, bounded. Generous: a long session's Overall Observation can
+#: run to several pages, and a box cut short would be checked as incomplete.
+_BOX_MAX = 20000
+
+
+class QualityCheckReport(BaseModel):
+    """The report's boxes as saved: the same boxes as `NotesFill`, plus the
+    safeguarding detail. Unknown keys are refused rather than passed on."""
+
+    model_config = {"extra": "forbid"}
+
+    consultation_notes: str = Field(default="", max_length=_BOX_MAX)
+    arrival_summary: str = Field(default="", max_length=_BOX_MAX)
+    observations: str = Field(default="", max_length=_BOX_MAX)
+    activities: str = Field(default="", max_length=_BOX_MAX)
+    departure_summary: str = Field(default="", max_length=_BOX_MAX)
+    concerns_raised: str = Field(default="", max_length=_BOX_MAX)
+    actions_required: str = Field(default="", max_length=_BOX_MAX)
+    recommendations: str = Field(default="", max_length=_BOX_MAX)
+    timekeeping: str = Field(default="", max_length=_BOX_MAX)
+    handover: str = Field(default="", max_length=_BOX_MAX)
+    visual_check: str = Field(default="", max_length=_BOX_MAX)
+    observation_of_initial_interaction: str = Field(default="", max_length=_BOX_MAX)
+    stimulation: str = Field(default="", max_length=_BOX_MAX)
+    emotional_warmth: str = Field(default="", max_length=_BOX_MAX)
+    ensuring_safety: str = Field(default="", max_length=_BOX_MAX)
+    guidance_and_boundaries: str = Field(default="", max_length=_BOX_MAX)
+    basic_care: str = Field(default="", max_length=_BOX_MAX)
+    food_provision: str = Field(default="", max_length=_BOX_MAX)
+    parents_presentation_and_attitude: str = Field(default="", max_length=_BOX_MAX)
+    challenges_resolution: str = Field(default="", max_length=_BOX_MAX)
+    summary_any_changes_needed_or_recommended_observation: str = Field(
+        default="", max_length=_BOX_MAX
+    )
+    safeguarding_detail: str = Field(default="", max_length=_BOX_MAX)
+
+
+class QualityCheckPerson(BaseModel):
+    """Somebody on the session record, as the check needs them."""
+
+    name: str = Field(min_length=1, max_length=200)
+    role: str = Field(default="", max_length=100)
+    attended: bool | None = None
+    #: A foster carer, special guardian or adoptive parent: never to be named
+    #: in the report (client specification, prompt 4).
+    protected: bool = False
+
+
+class QualityCheckSession(BaseModel):
+    """The session record: what was booked, and who was down to be there.
+
+    Times are already in the centre's local time and formatted by the CRM, so
+    this service and the model never have to work out a timezone.
+    """
+
+    reference: str = Field(default="", max_length=40)
+    service_type: str = Field(default="", max_length=80)
+    booked_start: str = Field(default="", max_length=40)
+    booked_end: str = Field(default="", max_length=40)
+    checked_in: str = Field(default="", max_length=40)
+    checked_out: str = Field(default="", max_length=40)
+    supervisor: str = Field(default="", max_length=200)
+    non_attendance_reason: str = Field(default="", max_length=1000)
+    people: list[QualityCheckPerson] = Field(default_factory=list, max_length=60)
+
+
+class QualityCheckRequest(BaseModel):
+    """A report to check, with what it must agree with."""
+
+    report: QualityCheckReport
+    #: The CRM's report type. `NON_ATTENDANCE` has fewer boxes.
+    report_type: str | None = Field(default=None, max_length=40)
+    safeguarding_concern: bool = False
+    #: The supervisor's own notes, as uploaded with "Upload my notes". Empty
+    #: when the report was typed directly.
+    original_notes: str = Field(default="", max_length=50000)
+    session: QualityCheckSession = Field(default_factory=QualityCheckSession)
+
+
+class QualityCheckItem(BaseModel):
+    """One check: pass, not applicable (with why) or issue (with detail)."""
+
+    check: str = Field(max_length=60)
+    label: str = Field(max_length=120)
+    result: Literal["pass", "not_applicable", "issue"]
+    reason: str = Field(default="", max_length=1000)
+    #: The report box the finding is about, or empty for the report as a whole.
+    field: str = Field(default="", max_length=80)
+    #: For an issue the supervisor can answer: one specific question.
+    question: str = Field(default="", max_length=500)
+
+
+class QualityCheckResult(BaseModel):
+    """The checklist. `checked` is False when nothing could be checked -- the
+    model was not available -- and then `checks` is empty, never guessed."""
+
+    checked: bool = False
+    checks: list[QualityCheckItem] = Field(default_factory=list, max_length=40)
+    summary: str = Field(default="", max_length=1500)
+    issues: int = Field(default=0, ge=0)
+    original_notes_used: bool = False

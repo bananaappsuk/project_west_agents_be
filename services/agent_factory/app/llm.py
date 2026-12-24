@@ -1092,3 +1092,309 @@ def _analyze_call_stub(call: dict) -> CallAnalysis:
         sentiment=sentiment, needs_reply=needs_reply, suggested_reply=suggested, confidence=0.5,
         intent=intent, case_ref=case_ref, **referrer_fields,
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Report notes — sorting a supervisor's own notes into the report's boxes
+#
+# The supervisor uploads or pastes their notes from a Family Time session; this
+# sorts what they wrote under the session record's headings. The answer is a
+# *suggestion*: the CRM shows it in the form's empty boxes and nothing is saved
+# until the supervisor has read it and pressed Save. The CRM, not this service,
+# owns the record (architecture row 13).
+#
+# The record may be put before the Family Court, so the prompt's rules are the
+# point: nothing added that the notes do not say, observed kept apart from
+# reported, no judgements, and a heading the notes do not cover left empty.
+# ─────────────────────────────────────────────────────────────────────────────
+
+#: The report's main boxes, in the order the form shows them. Must stay in
+#: step with `OBSERVATION_FIELDS` in pw-crm-be's `report_agent_client.py` and
+#: the report agent's `NotesFill` schema.
+REPORT_MAIN_FIELDS = (
+    "consultation_notes",
+    "arrival_summary",
+    "observations",
+    "activities",
+    "departure_summary",
+    "concerns_raised",
+    "actions_required",
+    "recommendations",
+)
+
+#: The centre's "Record of Family Time session" template headings, in its
+#: order. Named after the CRM's own report columns. Must stay in step with
+#: `NOTES_TEMPLATE_FIELDS` in pw-crm-be's `report_agent_client.py` and the
+#: report agent's `NotesFill` schema.
+REPORT_TEMPLATE_FIELDS = (
+    "timekeeping",
+    "handover",
+    "visual_check",
+    "observation_of_initial_interaction",
+    "stimulation",
+    "emotional_warmth",
+    "ensuring_safety",
+    "guidance_and_boundaries",
+    "basic_care",
+    "food_provision",
+    "parents_presentation_and_attitude",
+    "challenges_resolution",
+    "summary_any_changes_needed_or_recommended_observation",
+)
+
+#: Every box this fills.
+REPORT_NOTE_FIELDS = REPORT_MAIN_FIELDS + REPORT_TEMPLATE_FIELDS
+
+#: Not on a non-attendance report: the CRM hides these boxes there, because
+#: the sitting they describe never happened.
+_NOT_ON_NON_ATTENDANCE = ("activities", "departure_summary") + REPORT_TEMPLATE_FIELDS
+
+#: A bound on each box, not validation: one confused answer cannot put a book
+#: where a paragraph goes.
+_REPORT_FIELD_MAX_LEN = 10_000
+
+
+class ReportNotesFill(BaseModel):
+    consultation_notes: str = Field(
+        default="",
+        description="Conversations before the session with the foster carer, social "
+        "worker or family. Empty if the notes do not mention any.",
+    )
+    arrival_summary: str = Field(
+        default="",
+        description="Who arrived, when, and how the child and adults presented on "
+        "arrival. Empty if not mentioned.",
+    )
+    observations: str = Field(
+        default="",
+        description="The main factual account of the session: what was seen and "
+        "heard between the child and the adults.",
+    )
+    activities: str = Field(
+        default="",
+        description="What the child and adults did during the session. Empty if not "
+        "mentioned.",
+    )
+    departure_summary: str = Field(
+        default="",
+        description="How the session ended and the goodbyes. Empty if not mentioned.",
+    )
+    concerns_raised: str = Field(
+        default="",
+        description="Any concern the notes record as raised during the session, "
+        "stated as the notes state it. Empty if none is recorded.",
+    )
+    actions_required: str = Field(
+        default="",
+        description="Follow-up actions the notes record. Empty if none.",
+    )
+    recommendations: str = Field(
+        default="",
+        description="Recommendations the notes themselves make that are not about "
+        "changing future sessions. Empty if none.",
+    )
+    # ── The centre's template headings. Each only for what fits it closely. ──
+    timekeeping: str = Field(
+        default="",
+        description="Punctuality only: who was late or early, by how much, and any "
+        "reason given. Empty if not mentioned.",
+    )
+    handover: str = Field(
+        default="",
+        description="How the child was handed over between the carer, staff and "
+        "parent at the start and end. Empty if not mentioned.",
+    )
+    visual_check: str = Field(
+        default="",
+        description="A visual check of the child the notes record (marks, injuries, "
+        "clothing, appearance). Empty if not mentioned.",
+    )
+    observation_of_initial_interaction: str = Field(
+        default="",
+        description="How the child and parent first greeted and responded to each "
+        "other. Empty if not mentioned.",
+    )
+    stimulation: str = Field(
+        default="",
+        description="How the parent engaged the child in play, talk and learning. "
+        "Empty if not mentioned.",
+    )
+    emotional_warmth: str = Field(
+        default="",
+        description="Affection, praise and comfort between parent and child. Empty "
+        "if not mentioned.",
+    )
+    ensuring_safety: str = Field(
+        default="",
+        description="What the parent did to keep the child safe. Empty if not "
+        "mentioned.",
+    )
+    guidance_and_boundaries: str = Field(
+        default="",
+        description="Rules, limits and reminders given during the session, by the "
+        "parent to the child or by staff to the parent. Empty if not mentioned.",
+    )
+    basic_care: str = Field(
+        default="",
+        description="Toileting, nappies, washing, dressing and similar care. Empty if "
+        "not mentioned.",
+    )
+    food_provision: str = Field(
+        default="",
+        description="Food and drink brought or given during the session. Empty if "
+        "not mentioned.",
+    )
+    parents_presentation_and_attitude: str = Field(
+        default="",
+        description="How the parent presented and their attitude to the session and "
+        "to staff, as the notes describe it. Empty if not mentioned.",
+    )
+    challenges_resolution: str = Field(
+        default="",
+        description="Practical difficulties during the session and how they were "
+        "settled. Empty if none.",
+    )
+    summary_any_changes_needed_or_recommended_observation: str = Field(
+        default="",
+        description="Changes the notes say are needed or recommended for future "
+        "sessions. Empty if none.",
+    )
+
+
+def _same_text(value: str) -> str:
+    """A box's text reduced for comparison: case, spacing and end punctuation."""
+    return re.sub(r"\s+", " ", value).strip().strip(".").strip().lower()
+
+
+#: Where one sentence ends and the next begins: after . ! or ?, optionally
+#: followed by a closing quote, then whitespace. Two fixed-width lookbehinds
+#: because Python's `re` does not allow a variable-width one.
+_SENTENCE_BREAK = re.compile(r'(?<=[.!?])\s+|(?<=[.!?]["\u201d\'])\s+')
+
+
+def _sentences(value: str) -> list[str]:
+    return [s for s in _SENTENCE_BREAK.split(value.strip()) if s.strip()]
+
+
+def _drop_repeats(result: ReportNotesFill) -> None:
+    """Remove any sentence that repeats one already used in another box.
+
+    The prompt asks for each fact under one heading; this is the guard for the
+    answer that ignores it. The template headings are checked first, so where a
+    template heading and a main box carry the same sentence, the more specific
+    template heading keeps it and the main box loses it. Nothing is lost: the
+    sentence is still in the box that kept it.
+
+    Only a sentence repeated word for word (ignoring case, spacing and the end
+    full stop) is caught. A box with no repeated sentence keeps its text
+    exactly as it was, line breaks and all; a box whose every sentence is a
+    repeat is emptied.
+    """
+    seen: set[str] = set()
+    for field in REPORT_TEMPLATE_FIELDS + REPORT_MAIN_FIELDS:
+        value = getattr(result, field)
+        sentences = _sentences(value)
+        kept: list[str] = []
+        for sentence in sentences:
+            key = _same_text(sentence)
+            if key and key in seen:
+                continue
+            kept.append(sentence)
+            if key:
+                seen.add(key)
+        if len(kept) != len(sentences):
+            setattr(result, field, " ".join(kept))
+
+
+def fill_report_from_notes(payload: dict) -> ReportNotesFill:
+    """Sort a supervisor's notes into the report's boxes.
+
+    `payload` is `{"notes": str, "report_type": str | None}`. Returns every box,
+    an empty string where the notes say nothing for it.
+
+    Without a real key this returns every box empty rather than guessing with a
+    heuristic: putting the notes under the wrong heading in a court record is
+    worse than leaving the supervisor to place them.
+    """
+    notes = str((payload or {}).get("notes") or "").strip()
+    if not notes or not _is_real_key():
+        return ReportNotesFill()
+    report_type = str((payload or {}).get("report_type") or "")
+    result = _fill_report_llm(notes, report_type)
+    for field in REPORT_NOTE_FIELDS:
+        value = (getattr(result, field) or "").strip()
+        setattr(result, field, value[:_REPORT_FIELD_MAX_LEN])
+    if report_type.upper() == "NON_ATTENDANCE":
+        # Enforced here as well as asked for in the prompt: these boxes are
+        # hidden on a non-attendance report, so text in them would be saved
+        # without anybody seeing it.
+        for field in _NOT_ON_NON_ATTENDANCE:
+            setattr(result, field, "")
+    _drop_repeats(result)
+    return result
+
+
+def _fill_report_llm(notes: str, report_type: str) -> ReportNotesFill:
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from langchain_openai import ChatOpenAI
+
+    # No temperature pinned — some reasoning models (gpt-5.x, o-series) reject non-default values.
+    llm = ChatOpenAI(model=settings.openai_model, api_key=settings.openai_api_key)
+    filler = llm.with_structured_output(ReportNotesFill)
+    non_attendance = report_type.upper() == "NON_ATTENDANCE"
+    system = (
+        "You help a supervisor at Project West, a UK child contact centre, write up "
+        "their own record of a supervised Family Time session. You are given the "
+        "supervisor's own notes. Sort what the notes say under the record's headings "
+        "and write it as clear, factual, professional prose in British English "
+        "(DD/MM/YYYY dates).\n\n"
+        "This record may be put before the Family Court, so these rules are strict:\n"
+        "- Use only what the notes say. Never add a fact, name, time, place, quote or "
+        "detail that is not in the notes, and never guess at one.\n"
+        "- Keep what the supervisor saw or heard apart from what somebody told them, "
+        "and say who told them (for example: 'The foster carer reported that...').\n"
+        "- Do not judge, diagnose, assess risk or give an opinion the notes do not "
+        "give. Leave out words such as 'clearly', 'obviously' or 'manipulative' "
+        "unless they are quoted as someone's words.\n"
+        "- Keep any direct quotes exactly as written.\n"
+        "- A heading the notes say nothing about must be an empty string. An empty "
+        "heading is a correct answer, not a failure. Never fill a heading with text "
+        "that does not really belong under it just so that it is not empty.\n"
+        "- Put each piece of information under one heading only. Never repeat a "
+        "fact, sentence or quote in a second heading, even in other words.\n"
+        "- Leave nothing out. Every fact, time and quote in the notes must appear "
+        "exactly once, under one heading. A fact that fits no other heading goes "
+        "under observations.\n"
+        "- Do not decide whether something is a safeguarding concern. If the notes "
+        "record a concern, put it under concerns_raised as the notes state it.\n\n"
+        "Where a fact fits both a general heading and one of the centre's specific "
+        "headings, put it under the specific heading only:\n"
+        "- lateness or early arrival, and the reason given -> timekeeping "
+        "(arrival_summary keeps who arrived, with whom, and when)\n"
+        "- how the child and parent first greeted each other -> "
+        "observation_of_initial_interaction\n"
+        "- passing the child between carer, staff and parent -> handover\n"
+        "- food and drink -> food_provision\n"
+        "- reminders of rules given during the session -> guidance_and_boundaries\n"
+        "- praise, affection and comfort -> emotional_warmth\n"
+        "- how the parent played with or taught the child -> stimulation "
+        "(activities keeps a plain list of what they did)\n"
+        "- changes needed for future sessions -> "
+        "summary_any_changes_needed_or_recommended_observation\n"
+        "- follow-up tasks for staff -> actions_required\n"
+        "- the goodbyes -> departure_summary\n"
+        "- anything else seen during the session -> observations\n"
+    )
+    if non_attendance:
+        system += (
+            "\nThis session did not go ahead because the parent did not attend. Leave "
+            "activities, departure_summary and every one of the centre's specific "
+            "headings empty. Use arrival_summary for who arrived and when, and "
+            "observations for what happened while staff waited.\n"
+        )
+    return filler.invoke(
+        [
+            SystemMessage(content=system),
+            HumanMessage(content=f"The supervisor's notes:\n\n{notes}"),
+        ]
+    )
