@@ -9,7 +9,7 @@ runs without a paid key — it switches to the live LLM automatically once a rea
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -1120,6 +1120,80 @@ _COMMITMENT_MAX_WHAT = 200
 _COMMITMENT_MAX_QUOTE = 400
 
 
+#: Weekday names, in `date.weekday()`'s numbering.
+_WEEKDAYS = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
+
+#: A weekday used as a deadline, in the quote the promise was taken from.
+#:
+#: Only `by` and `before`, and deliberately not `on`. The difference is not
+#: pedantry: this centre runs weekly Family Time sessions on fixed weekdays, so
+#: "the Friday session" and "the contact on Friday" name *the session* and not
+#: a deadline, and they are among the commonest phrases in this material. "By
+#: Friday" is a deadline in almost every sentence it appears in; "on Friday" is
+#: a deadline in some and a session in others, and only a reader of the whole
+#: context can tell which. So the ambiguous preposition is left to the model,
+#: which has that context, and the unambiguous one is settled here, which does
+#: not need it.
+#:
+#: `next` and `following` are absent for the same reason, and it is the one the
+#: guard below already recorded: "next Friday" is ambiguous in English before it
+#: is ambiguous to a model -- on a Wednesday it means this coming Friday to some
+#: speakers and the Friday after to others. A pattern cannot settle what the
+#: language does not, so those phrasings fall through to the model's answer and
+#: the date check that follows it.
+_DEADLINE_WEEKDAY_RE = re.compile(
+    r"\b(?:by|before)\s+(?:the\s+)?(?:end\s+of\s+)?(?:this\s+)?"
+    r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+    re.IGNORECASE,
+)
+
+
+def _deadline_weekday(quote: str, day: date) -> date | None:
+    """The date a weekday deadline in `quote` names, counting from `day`.
+
+    The same move `_find_case_ref` makes, and for the same reason the comment at
+    the top of this file gives for re-deriving `case_ref` by regex: where a
+    pattern can settle something exactly, trusting a model to settle it is a
+    choice to be wrong occasionally for no gain. "By Friday" said on a Wednesday
+    is arithmetic, not judgement.
+
+    It is arithmetic the model was measurably getting wrong. Asked six times for
+    "I will confirm by Friday" on Wednesday 2 December 2026, it answered
+    2026-12-04 five times and 2026-12-02 -- the day of the message itself --
+    once; asked for "by Thursday" it returned nothing at all. Neither error is
+    catchable downstream, because a deadline of "today" and a missing deadline
+    are both things a real promise can have.
+
+    None, meaning "leave it to the model", in three cases, each because the
+    words do not settle it rather than because this is unfinished:
+
+      * **No `by`/`before` weekday in the quote.** Including the case where a
+        weekday is there under some other preposition; see the pattern above.
+
+      * **More than one weekday named.** "Confirm by Thursday and send the
+        notes by Monday" is one quote behind two promises with two deadlines,
+        and nothing here can tell which of them this entry is. The model has the
+        `what` to go on and this does not.
+
+      * **The deadline falls on the day the message was sent.** "By Friday"
+        said on a Friday is either today or the Friday a week away, and English
+        does not say which. Resolving it would be this function inventing a rule
+        nobody agreed to, on the one day of the week where it is most likely to
+        be wrong.
+
+    What comes back is always strictly after `day`, so it satisfies rule 3 of
+    `_tidy_commitments` by construction rather than by being checked.
+    """
+    names = {m.group(1).lower() for m in _DEADLINE_WEEKDAY_RE.finditer(quote or "")}
+    if len(names) != 1:
+        return None
+    ahead = (_WEEKDAYS[names.pop()] - day.weekday()) % 7
+    return day + timedelta(days=ahead) if ahead else None
+
+
 def _normalised(text: str) -> str:
     """Whitespace collapsed and case folded, for comparing a quote to its source.
 
@@ -1176,22 +1250,26 @@ def _tidy_commitments(
     promises with two owners -- so de-duplicating on the quote would lose one of
     them. The pair that matters, `what` plus `quote`, is compared instead.
 
-    **Known limitation, measured rather than supposed.** Rule 3 catches a date
-    behind the message and nothing else, so a relative deadline resolved to the
-    wrong day *in the right direction* survives it. Asked six times for "I will
+    Before rule 3, `_deadline_weekday` settles a "by Friday" in the quote by
+    arithmetic and overrides whatever date the model gave. That closes a hole
+    rule 3 could not: a deadline resolved to the wrong day *in the right
+    direction* passes the only test rule 3 performs. Asked six times for "I will
     confirm by Friday" on Wednesday 2 December 2026, the model answered
     2026-12-04 five times and 2026-12-02 -- the day of the message itself --
-    once. The wrong answer is indistinguishable from a real "I'll do it today",
-    so no guard here can reject it without rejecting the genuine case too.
+    once, and a due date of "today" is indistinguishable from a real "I'll do it
+    today", so no guard here could have rejected it.
+
+    **What remains, measured rather than supposed.** The resolver covers `by`
+    and `before` and leaves `on` to the model, because in this material a
+    weekday under `on` is as often a session as a deadline; it leaves "next
+    Friday" alone because English does not settle it; and it cannot touch "the
+    end of the week", "tomorrow" or "in a fortnight", which are the model's to
+    read. For all of those, rule 3's one test is still the only one there is.
 
     This is the same residue `_tidy_schedule` records above and leaves to the
     coordinator, and the same answer applies: the quote is carried beside the
     date for exactly this reason. A reader who doubts "due 2 December" can see
     "by Friday" next to it and correct it without opening the recording.
-    Resolving weekday names in code, instead of asking the model for a date,
-    would remove this class of error for the commonest phrasing -- but not for
-    "next Friday", which is ambiguous in English before it is ambiguous to a
-    model. Worth doing; deliberately not done here.
     """
     haystack = _normalised(source_text)
     kept: list[Commitment] = []
@@ -1211,7 +1289,14 @@ def _tidy_commitments(
         seen.add(key)
 
         due = str(getattr(item, "due", "") or "").strip()
-        if due:
+        # A weekday the quote names as a deadline outranks the model's date,
+        # rather than being used only to fill a blank one. The measured error
+        # was a date that was present and wrong, so a resolver that deferred to
+        # whatever arrived would not have caught the case it exists for.
+        resolved = _deadline_weekday(quote, day) if day else None
+        if resolved is not None:
+            due = resolved.isoformat()
+        elif due:
             asked = _as_day(due)
             due = asked.isoformat() if (asked and day and asked >= day) else ""
 

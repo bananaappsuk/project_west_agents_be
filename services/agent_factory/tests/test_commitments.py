@@ -17,7 +17,7 @@ coordinator sees a task, the transcript is somewhere else.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -25,6 +25,7 @@ from app.llm import (
     CallAnalysis,
     Commitment,
     MailAnalysis,
+    _deadline_weekday,
     _email_day,
     _normalised,
     _tidy_commitments,
@@ -256,3 +257,138 @@ def test_normalised_collapses_whitespace_and_case_only():
     assert _normalised("  I'LL\n\tEmail  you ") == "i'll email you"
     assert _normalised("") == ""
     assert _normalised(None) == ""
+
+
+# ── a weekday named as a deadline ───────────────────────────────────────────
+#
+# `_deadline_weekday` resolves "by Friday" by arithmetic and overrides the
+# model's own date. CALL_DAY is Wednesday 2 December 2026 throughout, which is
+# the day the misreading was actually measured on.
+#
+# Each case passes the quote as its own source, because rule 1 runs first and a
+# quote absent from the source never reaches the date at all.
+
+def due_for(quote: str, *, due: str = "", day: date | None = CALL_DAY) -> str:
+    """The `due` a commitment carrying `quote` comes out of the guard with."""
+    result = call(commitments=[Commitment(what="do the thing", quote=quote, due=due)])
+    _tidy_commitments(result, quote, day)
+    assert len(result.commitments) == 1, "the commitment itself should survive"
+    return result.commitments[0].due
+
+
+@pytest.mark.parametrize(
+    "quote,expected",
+    [
+        ("I'll confirm by Thursday", "2026-12-03"),
+        ("I'll confirm by Friday", "2026-12-04"),
+        ("I'll confirm by Saturday", "2026-12-05"),
+        ("I'll confirm by Sunday", "2026-12-06"),
+        # Over the weekend: the next Monday, not the one just gone.
+        ("I'll confirm by Monday", "2026-12-07"),
+        ("I'll confirm by Tuesday", "2026-12-08"),
+    ],
+)
+def test_a_weekday_deadline_is_worked_out_rather_than_asked_for(quote, expected):
+    assert due_for(quote) == expected
+
+
+def test_the_measured_wrong_answer_is_overridden():
+    """The case this exists for. One run in six put "by Friday" on the day of
+    the call, which no later guard can reject -- "I'll do it today" is a real
+    promise with a real deadline of today."""
+    assert due_for("I'll confirm by Friday", due="2026-12-02") == "2026-12-04"
+
+
+def test_the_measured_blank_is_filled():
+    """The other half: asked for "by Thursday" the model returned nothing."""
+    assert due_for("I'll confirm by Thursday", due="") == "2026-12-03"
+
+
+def test_a_right_answer_is_left_right():
+    assert due_for("I'll confirm by Friday", due="2026-12-04") == "2026-12-04"
+
+
+def test_before_counts_as_a_deadline_too():
+    assert due_for("I'll send it before Friday") == "2026-12-04"
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "I'll confirm by this Friday",
+        "I'll confirm by the end of Friday",
+        "I'll confirm by end of Friday",
+        "I'll confirm BY FRIDAY",
+    ],
+)
+def test_the_phrasings_around_it(quote):
+    assert due_for(quote) == "2026-12-04"
+
+
+# ── and where the words do not settle it ────────────────────────────────────
+
+def test_a_weekday_that_names_a_session_is_not_a_deadline():
+    """The trap this centre walks into: Family Time runs weekly on fixed
+    weekdays, so "the Friday session" is the commonest way a weekday appears in
+    this material and it is never a deadline. Nothing is resolved, and the
+    model's own date stands."""
+    assert due_for("I'll email about the Friday session", due="2026-12-09") == "2026-12-09"
+
+
+def test_on_a_weekday_is_left_to_the_model():
+    """"On Friday" is a deadline in some sentences and a session in others, and
+    only a reader of the whole context can tell. The model has that context."""
+    assert due_for("I'll call you on Friday", due="2026-12-09") == "2026-12-09"
+
+
+def test_next_friday_is_left_to_the_model():
+    """Ambiguous in English before it is ambiguous to a model."""
+    assert due_for("I'll confirm by next Friday", due="2026-12-11") == "2026-12-11"
+
+
+def test_the_same_weekday_as_the_message_is_left_to_the_model():
+    """"By Wednesday" said on a Wednesday is either today or a week away, and
+    the words do not say which."""
+    assert due_for("I'll confirm by Wednesday", due="2026-12-09") == "2026-12-09"
+
+
+def test_two_weekdays_in_one_quote_settle_nothing():
+    """One quote, two promises, two deadlines -- and no way here to tell which
+    of them this entry is. The model has the `what` to go on and this does not."""
+    quote = "I'll confirm by Thursday and send the notes by Monday"
+    assert due_for(quote, due="2026-12-10") == "2026-12-10"
+
+
+def test_the_same_weekday_twice_still_resolves():
+    """Repetition is not ambiguity."""
+    assert due_for("I'll confirm by Friday, and by Friday at the latest") == "2026-12-04"
+
+
+def test_a_resolved_weekday_still_needs_a_day_to_count_from():
+    """Without a day on the record there is nothing to count forward from, and
+    the answer is the one every other guard here gives: drop the date."""
+    assert due_for("I'll confirm by Friday", due="2026-12-04", day=None) == ""
+
+
+# ── the resolver on its own ─────────────────────────────────────────────────
+
+def test_deadline_weekday_returns_a_date_strictly_after_the_day():
+    """Rule 3 is satisfied by construction rather than by being checked, so
+    this is the property that keeps it so."""
+    for offset in range(7):
+        day = CALL_DAY + timedelta(days=offset)
+        for name in ("monday", "tuesday", "wednesday", "thursday", "friday",
+                     "saturday", "sunday"):
+            got = _deadline_weekday(f"by {name}", day)
+            if got is None:
+                assert name == day.strftime("%A").lower()
+                continue
+            assert got > day, (name, day)
+            assert got - day <= timedelta(days=6)
+            assert got.strftime("%A").lower() == name
+
+
+def test_deadline_weekday_ignores_what_is_not_a_weekday():
+    for quote in ("", "by tomorrow", "by the end of the week", "by month end",
+                  "by Fridayish", "standby Friday"):
+        assert _deadline_weekday(quote, CALL_DAY) is None, quote
