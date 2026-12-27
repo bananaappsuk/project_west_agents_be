@@ -46,6 +46,10 @@ def normalize_direction(value: object) -> str | None:
     return word if word in DIRECTIONS else None
 
 
+#: `Recording.agent` for a file somebody uploaded, whose `caller` is its filename.
+UPLOADED_AGENT = "Uploaded"
+
+
 class Recording(Base):
     __tablename__ = "recordings"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_id)

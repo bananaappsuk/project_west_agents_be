@@ -15,7 +15,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from .config import settings
-from . import taxonomy
+from . import reply_facts, taxonomy
 
 _PLACEHOLDER_KEYS = {"", "dummy", "sk-dummy", "changeme", "none", "null"}
 
@@ -367,6 +367,7 @@ def analyze_email(email: dict) -> MailAnalysis:
     # is matched against subject and body together -- a promise made in a subject
     # line is still a promise.
     _tidy_commitments(result, text, _email_day(email))
+    result.suggested_reply = reply_facts.tidy(result.suggested_reply)
     return result
 
 
@@ -451,6 +452,7 @@ def _analyze_llm(email: dict) -> MailAnalysis:
         "Copy these only from the message. An invented name or date of birth is "
         "worse than a blank: it is evidence a coordinator may act on."
         + _COMMITMENT_PROMPT
+        + reply_facts.prompt_block()
     )
     # The day the email arrived, written out in full, for the same reason the
     # call prompt carries the day of the call: a model asked to date "by Friday"
@@ -652,6 +654,7 @@ def analyze_call(call: dict) -> CallAnalysis:
     # top of the prompt is not that -- quoting it back is the failure this file's
     # first tests were written for.
     _tidy_commitments(result, text, _call_day(call))
+    result.suggested_reply = reply_facts.tidy(result.suggested_reply)
     return result
 
 
@@ -1440,6 +1443,7 @@ def _analyze_call_llm(call: dict) -> CallAnalysis:
         "checks these against the case record, so a blank is harmless and an invention "
         "sends a call to the wrong family."
         + _COMMITMENT_PROMPT
+        + reply_facts.prompt_block()
     )
     # The day of the call, written out in full. Without it a model asked for a
     # date has no anchor to count from, and "this Sunday" comes back as a day in

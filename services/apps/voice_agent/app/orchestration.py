@@ -61,7 +61,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .db import SessionLocal
-from .models import Recording
+from .models import UPLOADED_AGENT, Recording
 
 log = logging.getLogger("voice_agent.orchestration")
 
@@ -438,6 +438,10 @@ def build_handlers(*, session_factory=None):
             if recording is None:
                 return StepResult.fail("no recording %s" % ctx.subject_ref)
             payload = {f: getattr(recording, f, "") or "" for f in CALL_PAYLOAD_FIELDS}
+            if payload["agent"] == UPLOADED_AGENT:
+                # A filename is not who rang. Left empty, the CRM shows the
+                # name the caller gave on the call, or none.
+                payload["caller"] = ""
             # Read here but kept out of `payload`, which is what goes to the
             # model: a storage key has no business in a prompt, and
             # CALL_PAYLOAD_FIELDS is asserted against the pipeline's own

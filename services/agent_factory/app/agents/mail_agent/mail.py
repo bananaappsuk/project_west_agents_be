@@ -12,7 +12,7 @@ from typing import TypedDict
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
 
-from ... import taxonomy
+from ... import reply_facts, taxonomy
 from ...base import BaseAgent
 from ...config import settings
 from ...llm import analyze_email
@@ -47,6 +47,11 @@ def _guardrail(state: MailState) -> dict:
         analysis.get("needs_reply", False)
         and confidence >= settings.auto_send_confidence_threshold
         and not taxonomy.blocks_auto_send(category, flags)
+        # A draft stating something nobody supplied waits for a person.
+        and not reply_facts.problems(
+            analysis.get("suggested_reply", ""),
+            f"{state['email'].get('subject', '')} {state['email'].get('body', '')}",
+        )
     )
     return {
         "escalate": confidence < settings.confidence_threshold or "uncertain" in flags,
