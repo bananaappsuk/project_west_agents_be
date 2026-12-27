@@ -1,0 +1,36 @@
+-- Which proposal kinds have already been raised to the CRM for this email, as
+-- a JSON object keyed by kind:
+--
+--   {"CALL_FOLLOW_UP": "2026-12-23T09:14:02+00:00", "CASE_MATCH": "..."}
+--
+-- A guard against duplicates, and it is needed because POST /intake/proposal
+-- does not deduplicate: every call creates another row in a coordinator's
+-- queue. The CRM is right not to guess -- it cannot tell a correction from a
+-- repeat -- which leaves the caller responsible, and the caller is this
+-- service.
+--
+-- Re-analysis is routine. Re-running the backlog would otherwise raise every
+-- open commitment and every unresolved case match a second time. An unresolved
+-- match is the worse of the two: it is a standing condition, true until
+-- somebody settles it, so each re-run would add another copy of a question
+-- nobody has answered yet.
+--
+-- The timestamp is for a person reading the row. Nothing reads it back; the
+-- guard asks only whether a kind has a value. See app/proposal_log.py.
+--
+-- Nullable with no default, so Postgres records it in the catalogue without
+-- rewriting the table, and a deployment still running the previous code is
+-- unaffected. NULL means "nothing has been raised for this row", which is also
+-- what every row written before this column existed means -- and that is the
+-- honest reading: those rows pre-date any proposal being raised at all.
+--
+-- Nothing backfills. A row that already received a duplicate proposal before
+-- this existed keeps it; this stops the next one, and the CRM is where a
+-- coordinator dismisses the ones already sent.
+--
+-- There is no Alembic in this repo. Apply this by hand before deploying the
+-- code that writes the column -- `create_all` does not add a column to a
+-- table that already exists, so a missing column fails at runtime, not at
+-- deploy.
+
+ALTER TABLE emails ADD COLUMN IF NOT EXISTS proposals_raised JSONB;

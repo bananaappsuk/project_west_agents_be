@@ -14,9 +14,10 @@ did, and why).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 
-from . import commitments, crm_client
+from . import case_review, commitments, crm_client, proposal_log
 from .config import settings
 
 log = logging.getLogger("voice_agent.crm_sync")
@@ -509,6 +510,167 @@ async def _propose_follow_ups(payloads: list[dict], *, ext_id: str) -> int:
     return sent
 
 
+CASE_MATCH_KIND = "CASE_MATCH"
+
+#: Why a coordinator is being asked, in the two shapes the question comes in.
+#: `case_review.case_review_reason` draws the distinction and this restates it
+#: for a reader of the queue, who sees the note and not the reason code.
+_UNVERIFIED_NOTE = (
+    "The CRM found a candidate but could not settle it: either the match is "
+    "below the band it treats as decided, or a runner-up scored close enough "
+    "that picking the top one would be a guess. The candidates are in this "
+    "proposal; the call is logged against none of them until somebody chooses."
+)
+_UNMATCHED_NOTE = (
+    "The CRM found no candidate at all, and what was said points at a case "
+    "that already exists. So either the case is there and nothing in the call "
+    "matched it -- a name spelled differently, a number we do not hold -- or "
+    "it is not there and this needs a referral rather than a link."
+)
+
+
+def _confidence_fraction(value) -> float | None:
+    """A suggestion's confidence as the 0..1 the CRM's proposal schema wants.
+
+    Mirrors the reading convention in `case_review._points`, including its
+    rule that a value in (0, 1] is already a fraction rather than a
+    one-percent score: the CRM documents percentages, but a client sending
+    0.87 means 87%, and both agent UIs read it that way. Held in step by
+    `test_case_match_proposals`, which runs the same table of values through
+    both and asserts they agree.
+
+    None for anything unreadable, so an absent or nonsense score travels as no
+    confidence rather than as a made-up one -- which the CRM renders as "Needs
+    a decision", the honest answer.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    points = float(value)
+    if points != points or points in (float("inf"), float("-inf")):
+        return None
+    if 0 < points <= 1:
+        return points
+    if points < 0 or points > 100:
+        return None
+    return points / 100
+
+
+def case_match_proposal(
+    suggestions: list[dict],
+    *,
+    intent: str,
+    crm_status: str,
+    activity_ref: str | None,
+) -> dict | None:
+    """One proposal asking which case this call belongs to, or None.
+
+    One proposal, not one per candidate -- the opposite of
+    `follow_up_proposals`, and for a reason worth stating. Several promises in
+    one call are several independent things to chase, each of which a
+    coordinator may accept or reject on its own. Several candidate cases are
+    one question with several possible answers, and splitting it would ask the
+    same question four times and invite four contradictory answers.
+
+    No `case_ref`, ever. The CRM's own schema says so for this kind -- "for a
+    CASE_MATCH the candidates belong in `options`; this is for a match already
+    established" -- and the reason is that naming one would file the question
+    on the case it is asking about. `activity_ref` is what the proposal is
+    asking to link, which is what the CRM documents it as.
+
+    Confidence *is* sent here, unlike a follow-up. A follow-up carries none
+    because we have no calibrated number for it; a case match carries the
+    CRM's own score for its own candidate, which is the one number on this
+    path that was not invented. For an unmatched call there is no candidate
+    and so no score, and the absence is the point.
+    """
+    if not activity_ref:
+        return None
+    raw = suggested_case(suggestions)
+    reason = case_review.case_review_reason(raw, intent, crm_status)
+    if reason is None:
+        return None
+
+    candidates = list(suggestions or [])
+    if reason == case_review.REVIEW_UNVERIFIED and candidates:
+        best = candidates[0]
+        who = str(best.get("family_name") or "").strip()
+        ref = str(best.get("case_ref") or "").strip()
+        closest = f"{who} ({ref})" if who and ref else (ref or who or "a candidate")
+        summary = f"Which case is this call about? Closest is {closest}"
+        confidence = _confidence_fraction(best.get("confidence"))
+        note = _UNVERIFIED_NOTE
+    else:
+        summary = "Which case is this call about? The CRM matched nothing"
+        confidence = None
+        note = _UNMATCHED_NOTE
+
+    lines = []
+    for index, candidate in enumerate(candidates, start=1):
+        ref = str(candidate.get("case_ref") or "").strip()
+        who = str(candidate.get("family_name") or "").strip()
+        band = str(candidate.get("band") or "").strip()
+        points = candidate.get("confidence")
+        described = " ".join(
+            part for part in (who, f"({ref})" if ref else "", f"-- {band}" if band else "")
+            if part
+        )
+        if points is not None:
+            described = f"{described} at {points}"
+        lines.append(f"{index}. {described}".rstrip())
+
+    detail = note if not lines else note + "\n\nCandidates the CRM offered:\n" + "\n".join(lines)
+
+    return {
+        "kind": CASE_MATCH_KIND,
+        "summary": summary[:_SUMMARY_MAX],
+        "detail": detail,
+        "options": {"reason": reason, "candidates": candidates},
+        "confidence": confidence,
+        "uncertainty_note": note,
+        "activity_ref": activity_ref,
+    }
+
+
+async def _propose_case_match(payload: dict | None, *, ext_id: str) -> bool:
+    """Raise the case-match proposal, if there is one. True if it reached the CRM.
+
+    Swallows its failure for the same reason `_propose_follow_ups` does: the
+    call has already been analysed, submitted and logged by the time this
+    runs, and losing that to a proposal that changes nothing in the CRM would
+    cost more than the proposal is worth. The return value is what decides
+    whether the row records the kind as raised, so a refused proposal is tried
+    again on the next analysis rather than being marked done.
+    """
+    if payload is None:
+        return False
+    try:
+        await crm_client.submit_proposal(payload)
+        return True
+    except Exception as exc:
+        log.warning(
+            "case-match proposal FAILED: recording ext_id=%s summary=%r: %s",
+            ext_id, payload.get("summary"), exc,
+        )
+        return False
+
+
+def _note_raised(on_raised: Callable[[str], None] | None, kind: str) -> None:
+    """Tell the caller a kind was raised, without letting that fail the call.
+
+    The caller persists this so the next analysis does not raise the same kind
+    again. A callback that throws would cost the submission this runs after,
+    which is the trade `_propose_follow_ups` already makes and settles the
+    same way: the worst outcome here is one duplicate proposal on a re-run,
+    and that is cheaper than losing an analysed call.
+    """
+    if on_raised is None:
+        return
+    try:
+        on_raised(kind)
+    except Exception as exc:
+        log.warning('could not record proposal kind %s as raised: %s', kind, exc)
+
+
 async def after_call_analysis(
     recording_payload: dict,
     analysis: dict,
@@ -516,6 +678,8 @@ async def after_call_analysis(
     recording_key: str = "",
     call_started_at: datetime | None = None,
     direction: str | None = None,
+    already_raised: dict | None = None,
+    on_raised: Callable[[str], None] | None = None,
 ) -> tuple[str, str | None, str | None, list[dict]]:
     """Returns (crm_status, crm_reference, activity_ref, match_suggestions).
 
@@ -757,8 +921,27 @@ async def after_call_analysis(
     # failing to raise it must not change what this call reports about the
     # submission that did happen. `crm_status` is already settled above and
     # nothing below touches it.
-    await _propose_follow_ups(
-        follow_up_proposals(analysis, activity_ref=activity_ref), ext_id=ext_id
-    )
+    if not proposal_log.already_raised(already_raised, FOLLOW_UP_KIND):
+        if await _propose_follow_ups(
+            follow_up_proposals(analysis, activity_ref=activity_ref), ext_id=ext_id
+        ):
+            _note_raised(on_raised, FOLLOW_UP_KIND)
+
+    # Which case this belongs to, where the CRM could not settle it. Raised
+    # beside the follow-ups and guarded the same way, but it is the one that
+    # most needed the guard: a promise is proposed once because the call is
+    # analysed once, while an unresolved match stays unresolved, so every
+    # re-run of the backlog would ask the same unanswered question again.
+    if not proposal_log.already_raised(already_raised, CASE_MATCH_KIND):
+        if await _propose_case_match(
+            case_match_proposal(
+                suggestions,
+                intent=intent,
+                crm_status=crm_status,
+                activity_ref=activity_ref,
+            ),
+            ext_id=ext_id,
+        ):
+            _note_raised(on_raised, CASE_MATCH_KIND)
 
     return crm_status, crm_reference, activity_ref, suggestions

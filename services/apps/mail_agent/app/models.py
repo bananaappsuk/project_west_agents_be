@@ -138,6 +138,18 @@ class Email(Base):
     # NULL means an email analysed before this existed. `[]` means analysed and
     # nothing was promised, the ordinary answer for most mail.
     commitments: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    # Which proposal kinds have already been raised to the CRM for this row,
+    # keyed by kind: {"CALL_FOLLOW_UP": "<iso>", "CASE_MATCH": "<iso>"}.
+    #
+    # A duplicate guard. POST /intake/proposal does not deduplicate, and
+    # re-analysis is routine -- the `crm_case` guard a few lines down says so
+    # itself -- so without this, re-running the backlog raises every open
+    # commitment and every unresolved match again. See app/proposal_log.py.
+    #
+    # NULL means nothing has been raised, which is also what every row written
+    # before this column existed means, and that reading is honest: those rows
+    # pre-date proposals being raised at all.
+    proposals_raised: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # ── Project West mailbox identity and receiving-address evidence ──────────
     # THE authorization key. Every read filters on it; set at insert and never
     # written again (see the immutability trigger in migrate_pw_mailbox_model.sql).

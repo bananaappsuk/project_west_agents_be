@@ -127,6 +127,11 @@ class _Recording:
         # suggestion is only stored over another suggestion, never over a
         # coordinator's confirmed case.
         self.crm_case = None
+        # Read before the submission and written after it, so like `crm_case`
+        # it has to exist on the stub rather than only being assigned. The
+        # handler reads it to decide whether a proposal has already been
+        # raised for this call; None means none has.
+        self.proposals_raised = None
 
 
 class _Session:

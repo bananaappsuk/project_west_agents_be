@@ -413,7 +413,7 @@ def build_handlers(*, session_factory=None):
     """
     from platform_orchestration import HandlerRegistry, StepResult
 
-    from . import agent_client, commitments, crm_sync
+    from . import agent_client, commitments, crm_sync, proposal_log
 
     sessions = session_factory or SessionLocal
     handlers = HandlerRegistry()
@@ -505,7 +505,21 @@ def build_handlers(*, session_factory=None):
         # what the pipeline does today.
         crm_status, crm_reference, activity_ref = "none", None, None
         suggestions: list[dict] = []
+        # Which proposal kinds this row has already had raised, and which this
+        # run raises. Read before the submission and written after it, in the
+        # transaction below, because POST /intake/proposal does not
+        # deduplicate: without this, re-running the backlog asks every
+        # unresolved question again. See app/proposal_log.py.
+        #
+        # A separate read rather than reading it off the row fetched below,
+        # because that fetch happens after the submission and the guard has to
+        # be known before it. One primary-key get, on a path that has just
+        # spent several seconds in a model.
+        newly_raised: list[str] = []
         if submit:
+            async with sessions() as session:
+                before = await session.get(Recording, ctx.subject_ref)
+                already_raised = before.proposals_raised if before else None
             (
                 crm_status,
                 crm_reference,
@@ -517,6 +531,8 @@ def build_handlers(*, session_factory=None):
                 recording_key=recording_key,
                 call_started_at=call_started_at,
                 direction=direction,
+                already_raised=already_raised,
+                on_raised=newly_raised.append,
             )
 
         async with sessions() as session:
@@ -562,6 +578,14 @@ def build_handlers(*, session_factory=None):
                 existing = recording.crm_case or {}
                 if existing.get("status") != "confirmed":
                     recording.crm_case = crm_sync.suggested_case(suggestions)
+                # What was actually raised this run, recorded so the next
+                # analysis of this call does not raise it again. Only kinds
+                # that reached the CRM are here: a refused proposal is left
+                # unmarked on purpose, so it is retried rather than lost.
+                for kind in newly_raised:
+                    recording.proposals_raised = proposal_log.with_raised(
+                        recording.proposals_raised, kind
+                    )
                 # Deliberately absent from the StepResult below: `safe_output`
                 # is a whitelist and a family name has no business in the run
                 # audit trail, exactly as for `extracted`.
