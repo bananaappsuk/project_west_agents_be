@@ -317,7 +317,9 @@ async def analyze_and_persist(
             raised_now: list[str] = []
             async with sem:
                 status, ref, activity_ref, suggestions = await crm_sync.after_email_analysis(
-                    payload_by_id[email_id], a, (attachments_by_id or {}).get(email_id),
+                    payload_by_id[email_id],
+                    {**a, "safeguarding_indicator": True} if email_id in restricted_ids else a,
+                    (attachments_by_id or {}).get(email_id),
                     already_raised=raised_by_id.get(email_id),
                     on_raised=raised_now.append,
                 )

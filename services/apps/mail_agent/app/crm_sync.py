@@ -272,6 +272,23 @@ def _safeguarding_flags(values: list[str] | None) -> list[str]:
     return sorted(out)
 
 
+def _safeguarding_fields(analysis: dict) -> dict:
+    """What tells the CRM a contact may concern somebody's safety.
+
+    Sent on messages and change requests as well as referrals, so the CRM can
+    alert the office on arrival instead of when somebody reaches the item.
+    Empty when there is no concern, which leaves those payloads as they were.
+    """
+    flags = _safeguarding_flags(analysis.get("safeguarding_flags"))
+    if not (
+        flags
+        or analysis.get("safeguarding_indicator")
+        or "safeguarding_indicator" in (analysis.get("flags") or [])
+    ):
+        return {}
+    return {"safeguarding_concern": True, "safeguarding_flags": flags}
+
+
 def _referral_ref_in(*texts: str | None) -> str | None:
     """The PW-R- reference an email quotes back, if any.
 
@@ -771,6 +788,7 @@ async def after_email_analysis(
                     "external_ref": uid,
                     "source_payload": {"thread_id": uid},
                     **identity_of(analysis),
+                    **_safeguarding_fields(analysis),
                 }
                 if analysis.get("preferred_start_at"):
                     payload["preferred_start_at"] = analysis["preferred_start_at"]
@@ -817,6 +835,7 @@ async def after_email_analysis(
                     "external_ref": uid,
                     "source_payload": {"thread_id": uid},
                     **identity_of(analysis),
+                    **_safeguarding_fields(analysis),
                 }
                 res = await crm_client.submit_communication(payload)
                 suggestions = _suggestions_of(res)

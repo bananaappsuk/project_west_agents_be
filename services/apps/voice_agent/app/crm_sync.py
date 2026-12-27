@@ -324,6 +324,40 @@ def crm_direction(direction: str | None) -> str | None:
     return word if word in ("INBOUND", "OUTBOUND") else None
 
 
+#: The CRM's controlled safeguarding vocabulary, as in the Mail Agent. A value
+#: outside it is refused at approval, so anything unrecognised is dropped.
+_SAFEGUARDING_FLAGS = {
+    "domestic_abuse", "child_abuse_neglect", "substance_misuse", "mental_health",
+    "abduction_risk", "violence_or_aggression", "relevant_convictions",
+}
+
+
+def _safeguarding_flags(values: list[str] | None) -> list[str]:
+    out: set[str] = set()
+    for v in values or []:
+        norm = (v or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if norm in _SAFEGUARDING_FLAGS:
+            out.add(norm)
+    return sorted(out)
+
+
+def _safeguarding_fields(analysis: dict) -> dict:
+    """What tells the CRM a contact may concern somebody's safety.
+
+    Sent on messages and change requests as well as referrals, so the CRM can
+    alert the office on arrival instead of when somebody reaches the item.
+    Empty when there is no concern, which leaves those payloads as they were.
+    """
+    flags = _safeguarding_flags(analysis.get("safeguarding_flags"))
+    if not (
+        flags
+        or analysis.get("safeguarding_indicator")
+        or "safeguarding_indicator" in (analysis.get("flags") or [])
+    ):
+        return {}
+    return {"safeguarding_concern": True, "safeguarding_flags": flags}
+
+
 def _source_payload(agent: str, recording_key: str) -> dict:
     """The sender's own context for a submission, which a reviewer never edits.
 
@@ -786,6 +820,7 @@ async def after_call_analysis(
                 "referrer_type": _enum_or_none(analysis.get("referrer_type") or "SELF", _REFERRER_TYPES) or "SELF",
                 "service_requested": _enum_or_none(analysis.get("service_requested") or "", _SERVICE_TYPES),
                 "help_needed": analysis.get("help_needed") or summary or "Referral request",
+                "safeguarding_flags": _safeguarding_flags(analysis.get("safeguarding_flags")),
                 # children is a plain (non-nullable) list on the CRM's schema — an empty
                 # list is the correct "none" value, never a JSON null. Ages the
                 # caller never gave are filled in rather than sent blank; see
@@ -836,6 +871,7 @@ async def after_call_analysis(
                 "external_ref": ext_id,
                 "source_payload": _source_payload(agent, recording_key),
                 **identity_of(analysis),
+                **_safeguarding_fields(analysis),
             }
             if analysis.get("preferred_start_at"):
                 payload["preferred_start_at"] = analysis["preferred_start_at"]
@@ -891,6 +927,7 @@ async def after_call_analysis(
                 "external_ref": ext_id,
                 "source_payload": _source_payload(agent, recording_key),
                 **identity_of(analysis),
+                **_safeguarding_fields(analysis),
             }
             res = await crm_client.submit_communication(payload)
             suggestions = _suggestions_of(res)
