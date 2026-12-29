@@ -8,7 +8,9 @@ runs without a paid key — it switches to the live LLM automatically once a rea
 
 from __future__ import annotations
 
+import logging
 import re
+import time
 from datetime import date, datetime, timedelta
 from typing import Literal
 
@@ -16,6 +18,8 @@ from pydantic import BaseModel, Field
 
 from .config import settings
 from . import reply_facts, taxonomy
+
+log = logging.getLogger("agent_factory")
 
 _PLACEHOLDER_KEYS = {"", "dummy", "sk-dummy", "changeme", "none", "null"}
 
@@ -1529,3 +1533,481 @@ def _analyze_call_stub(call: dict) -> CallAnalysis:
         sentiment=sentiment, needs_reply=needs_reply, suggested_reply=suggested, confidence=0.5,
         intent=intent, case_ref=case_ref, **referrer_fields,
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Report notes — sorting a supervisor's own notes into the report's boxes
+#
+# The supervisor uploads or pastes their notes from a Family Time session; this
+# sorts what they wrote under the session record's headings. The answer is a
+# *suggestion*: the CRM shows it in the form's empty boxes and nothing is saved
+# until the supervisor has read it and pressed Save. The CRM, not this service,
+# owns the record (architecture row 13).
+#
+# The record may be put before the Family Court, so the prompt's rules are the
+# point: nothing added that the notes do not say, observed kept apart from
+# reported, no judgements, and a heading the notes do not cover left empty.
+# ─────────────────────────────────────────────────────────────────────────────
+
+#: The report's main boxes, in the order the form shows them. Must stay in
+#: step with `OBSERVATION_FIELDS` in pw-crm-be's `report_agent_client.py` and
+#: the report agent's `NotesFill` schema.
+REPORT_MAIN_FIELDS = (
+    "consultation_notes",
+    "arrival_summary",
+    "observations",
+    "activities",
+    "departure_summary",
+    "concerns_raised",
+    "actions_required",
+    "recommendations",
+)
+
+#: The centre's "Record of Family Time session" template headings, in its
+#: order. Named after the CRM's own report columns. Must stay in step with
+#: `NOTES_TEMPLATE_FIELDS` in pw-crm-be's `report_agent_client.py` and the
+#: report agent's `NotesFill` schema.
+REPORT_TEMPLATE_FIELDS = (
+    "timekeeping",
+    "handover",
+    "visual_check",
+    "observation_of_initial_interaction",
+    "stimulation",
+    "emotional_warmth",
+    "ensuring_safety",
+    "guidance_and_boundaries",
+    "basic_care",
+    "food_provision",
+    "parents_presentation_and_attitude",
+    "challenges_resolution",
+    "summary_any_changes_needed_or_recommended_observation",
+)
+
+#: Every box this fills.
+REPORT_NOTE_FIELDS = REPORT_MAIN_FIELDS + REPORT_TEMPLATE_FIELDS
+
+#: Not on a non-attendance report: the CRM hides these boxes there, because
+#: the sitting they describe never happened.
+_NOT_ON_NON_ATTENDANCE = ("activities", "departure_summary") + REPORT_TEMPLATE_FIELDS
+
+#: A bound on each box, not validation: one confused answer cannot put a book
+#: where a paragraph goes.
+_REPORT_FIELD_MAX_LEN = 10_000
+
+
+class ReportNotesFill(BaseModel):
+    consultation_notes: str = Field(
+        default="",
+        description="Conversations before the session with the foster carer, social "
+        "worker or family. Empty if the notes do not mention any.",
+    )
+    arrival_summary: str = Field(
+        default="",
+        description="Who arrived, when, and how the child and adults presented on "
+        "arrival. Empty if not mentioned.",
+    )
+    observations: str = Field(
+        default="",
+        description="The main factual account of the session: what was seen and "
+        "heard between the child and the adults.",
+    )
+    activities: str = Field(
+        default="",
+        description="What the child and adults did during the session. Empty if not "
+        "mentioned.",
+    )
+    departure_summary: str = Field(
+        default="",
+        description="How the session ended and the goodbyes. Empty if not mentioned.",
+    )
+    concerns_raised: str = Field(
+        default="",
+        description="Any concern the notes record as raised during the session, "
+        "stated as the notes state it. Empty if none is recorded.",
+    )
+    actions_required: str = Field(
+        default="",
+        description="Follow-up actions the notes record. Empty if none.",
+    )
+    recommendations: str = Field(
+        default="",
+        description="Recommendations the notes themselves make that are not about "
+        "changing future sessions. Empty if none.",
+    )
+    # ── The centre's template headings. Each only for what fits it closely. ──
+    timekeeping: str = Field(
+        default="",
+        description="Punctuality only: who was late or early, by how much, and any "
+        "reason given. Empty if not mentioned.",
+    )
+    handover: str = Field(
+        default="",
+        description="How the child was handed over between the carer, staff and "
+        "parent at the start and end. Empty if not mentioned.",
+    )
+    visual_check: str = Field(
+        default="",
+        description="A visual check of the child the notes record (marks, injuries, "
+        "clothing, appearance). Empty if not mentioned.",
+    )
+    observation_of_initial_interaction: str = Field(
+        default="",
+        description="How the child and parent first greeted and responded to each "
+        "other. Empty if not mentioned.",
+    )
+    stimulation: str = Field(
+        default="",
+        description="How the parent engaged the child in play, talk and learning. "
+        "Empty if not mentioned.",
+    )
+    emotional_warmth: str = Field(
+        default="",
+        description="Affection, praise and comfort between parent and child. Empty "
+        "if not mentioned.",
+    )
+    ensuring_safety: str = Field(
+        default="",
+        description="What the parent did to keep the child safe. Empty if not "
+        "mentioned.",
+    )
+    guidance_and_boundaries: str = Field(
+        default="",
+        description="Rules, limits and reminders given during the session, by the "
+        "parent to the child or by staff to the parent. Empty if not mentioned.",
+    )
+    basic_care: str = Field(
+        default="",
+        description="Toileting, nappies, washing, dressing and similar care. Empty if "
+        "not mentioned.",
+    )
+    food_provision: str = Field(
+        default="",
+        description="Food and drink brought or given during the session. Empty if "
+        "not mentioned.",
+    )
+    parents_presentation_and_attitude: str = Field(
+        default="",
+        description="How the parent presented and their attitude to the session and "
+        "to staff, as the notes describe it. Empty if not mentioned.",
+    )
+    challenges_resolution: str = Field(
+        default="",
+        description="Practical difficulties during the session and how they were "
+        "settled. Empty if none.",
+    )
+    summary_any_changes_needed_or_recommended_observation: str = Field(
+        default="",
+        description="Changes the notes say are needed or recommended for future "
+        "sessions. Empty if none.",
+    )
+
+
+def _same_text(value: str) -> str:
+    """A box's text reduced for comparison: case, spacing and end punctuation."""
+    return re.sub(r"\s+", " ", value).strip().strip(".").strip().lower()
+
+
+#: Where one sentence ends and the next begins: after . ! or ?, optionally
+#: followed by a closing quote, then whitespace. Two fixed-width lookbehinds
+#: because Python's `re` does not allow a variable-width one.
+_SENTENCE_BREAK = re.compile(r'(?<=[.!?])\s+|(?<=[.!?]["\u201d\'])\s+')
+
+
+def _sentences(value: str) -> list[str]:
+    return [s for s in _SENTENCE_BREAK.split(value.strip()) if s.strip()]
+
+
+def _drop_repeats(result: ReportNotesFill) -> None:
+    """Remove any sentence that repeats one already used in another box.
+
+    The prompt asks for each fact under one heading; this is the guard for the
+    answer that ignores it. The template headings are checked first, so where a
+    template heading and a main box carry the same sentence, the more specific
+    template heading keeps it and the main box loses it. Nothing is lost: the
+    sentence is still in the box that kept it.
+
+    Only a sentence repeated word for word (ignoring case, spacing and the end
+    full stop) is caught. A box with no repeated sentence keeps its text
+    exactly as it was, line breaks and all; a box whose every sentence is a
+    repeat is emptied.
+    """
+    seen: set[str] = set()
+    for field in REPORT_TEMPLATE_FIELDS + REPORT_MAIN_FIELDS:
+        value = getattr(result, field)
+        sentences = _sentences(value)
+        kept: list[str] = []
+        for sentence in sentences:
+            key = _same_text(sentence)
+            if key and key in seen:
+                continue
+            kept.append(sentence)
+            if key:
+                seen.add(key)
+        if len(kept) != len(sentences):
+            setattr(result, field, " ".join(kept))
+
+
+def fill_report_from_notes(payload: dict) -> ReportNotesFill:
+    """Sort a supervisor's notes into the report's boxes.
+
+    `payload` is `{"notes": str, "report_type": str | None}`. Returns every box,
+    an empty string where the notes say nothing for it.
+
+    Without a real key this returns every box empty rather than guessing with a
+    heuristic: putting the notes under the wrong heading in a court record is
+    worse than leaving the supervisor to place them.
+    """
+    notes = str((payload or {}).get("notes") or "").strip()
+    if not notes or not _is_real_key():
+        return ReportNotesFill()
+    report_type = str((payload or {}).get("report_type") or "")
+    result = _fill_report_llm(notes, report_type)
+    for field in REPORT_NOTE_FIELDS:
+        value = (getattr(result, field) or "").strip()
+        setattr(result, field, value[:_REPORT_FIELD_MAX_LEN])
+    if report_type.upper() == "NON_ATTENDANCE":
+        # Enforced here as well as asked for in the prompt: these boxes are
+        # hidden on a non-attendance report, so text in them would be saved
+        # without anybody seeing it.
+        for field in _NOT_ON_NON_ATTENDANCE:
+            setattr(result, field, "")
+    _drop_repeats(result)
+    return result
+
+
+#: A clock time as notes write it: 9.40, 10:05, 1.55pm.
+_NOTE_TIME = re.compile(r"(?<![\d.:£$])([01]?\d|2[0-3])[.:]([0-5]\d)(?![\d]|[.:]\d)")
+_NOTE_QUOTE = re.compile(r'["\u201c]([^"\u201c\u201d\n]{3,})["\u201d]')
+
+#: Speech marked with single quotes; an apostrophe inside a word is not one.
+_NOTE_SINGLE_QUOTE = re.compile(
+    r"(?<!\w)['\u2018]((?:[^'\u2018\u2019\n]|(?<=\w)['\u2019](?=\w)){3,})['\u2019](?!\w)"
+)
+
+
+#: The report agent waits 90 seconds in all, so what went missing is asked for
+#: only when there is time left, and that second, short answer is itself bounded.
+_REPAIR_IF_WITHIN_SECONDS = 55.0
+_REPAIR_TIMEOUT_SECONDS = 25.0
+
+
+def _clock_times(text: str) -> dict[tuple[int, str], str]:
+    """Each time in `text`, keyed so that 1.55pm and 13:55 are the same."""
+    return {(int(m[1]) % 12, m[2]): m[0] for m in _NOTE_TIME.finditer(text)}
+
+
+def _plain_words(text: str) -> str:
+    return re.sub(r"\W+", " ", text).strip().lower()
+
+
+def _quote_tail(quote: str) -> str:
+    """A quote's last few words, which is what it is recognised by: a carer's
+    name taken out of a quote must not make it look like a different one."""
+    return " ".join(_plain_words(quote).split()[-3:])
+
+
+def _unquote_reported_speech(notes: str, result: ReportNotesFill) -> None:
+    """Take the quotation marks off anything the notes did not quote.
+
+    The words stay. Presenting reported speech as somebody's exact words is
+    inventing a quotation (the client's prompt 10), and the model sometimes
+    does so however it is told.
+    """
+    quoted = " | ".join(
+        _plain_words(quote)
+        for pattern in (_NOTE_QUOTE, _NOTE_SINGLE_QUOTE)
+        for quote in pattern.findall(notes)
+    )
+
+    def keep_or_unquote(match: re.Match[str]) -> str:
+        if match[0].startswith("["):  # "[Unclear, please check: ...]"
+            return match[0]
+        return match[0] if _quote_tail(match[1]) in quoted else match[1]
+
+    marks = re.compile(r"\[Unclear[^\]]*\]|" + _NOTE_QUOTE.pattern)
+    for field in REPORT_NOTE_FIELDS:
+        setattr(result, field, marks.sub(keep_or_unquote, getattr(result, field)))
+
+
+def _lost_from_notes(notes: str, text: str) -> list[str]:
+    """The times and quotes in the notes that are nowhere in `text`.
+
+    Not proof that the rest is right: only what code can compare exactly.
+    """
+    kept = _clock_times(text)
+    lost = [said for key, said in _clock_times(notes).items() if key not in kept]
+    words = _plain_words(text)
+    for quote in _NOTE_QUOTE.findall(notes):
+        tail = _quote_tail(quote)
+        if tail and tail not in words:
+            lost.append(f'"{quote}"')
+    return lost
+
+
+def _add_what_was_lost(
+    notes: str, answer: ReportNotesFill, extra: ReportNotesFill, lost: list[str]
+) -> list[str]:
+    """Add to `answer` the sentences of `extra` that bring back something lost.
+
+    Only those: a model asked for the missing parts tends to repeat others.
+    Returns what is still lost.
+    """
+    wanted = set(lost)
+    for field in REPORT_NOTE_FIELDS:
+        for sentence in _sentences(getattr(extra, field)):
+            found = wanted - set(_lost_from_notes(notes, sentence))
+            if found:
+                wanted -= found
+                before = getattr(answer, field).strip()
+                setattr(answer, field, f"{before} {sentence}".strip())
+    return [item for item in lost if item in wanted]
+
+
+def _say_what_is_lost(answer: ReportNotesFill, lost: list[str]) -> None:
+    """Tell the supervisor, in the draft itself, what could not be placed.
+
+    Nothing is saved until they have read the boxes, so this is seen and
+    removed by them. A quote is not repeated here: it may name a carer.
+    """
+    times = [item for item in lost if not item.startswith('"')]
+    missing = ["the time " + item for item in times]
+    if len(times) < len(lost):
+        missing.append("something that was said")
+    note = f"[Please check: {' and '.join(missing)} in your notes may be missing here.]"
+    answer.observations = f"{answer.observations.strip()} {note}".strip()
+
+
+def _fill_report_llm(notes: str, report_type: str) -> ReportNotesFill:
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from langchain_openai import ChatOpenAI
+
+    # No temperature pinned — some reasoning models (gpt-5.x, o-series) reject non-default values.
+    def filler(**limits):
+        # Reports have their own model setting; mail and voice keep `openai_model`.
+        llm = ChatOpenAI(
+            model=settings.report_openai_model or settings.openai_model,
+            api_key=settings.openai_api_key,
+            **limits,
+        )
+        # Named rather than left to the library's default: gpt-6-luna does not
+        # accept function calling here while it is reasoning.
+        return llm.with_structured_output(ReportNotesFill, method="json_schema")
+
+    non_attendance = report_type.upper() == "NON_ATTENDANCE"
+    system = (
+        "You help a supervisor at Project West, a UK child contact centre, write up "
+        "their own record of a supervised Family Time session. You are given the "
+        "supervisor's own notes. Sort what the notes say under the record's headings "
+        "and write it as clear, factual, professional prose in British English "
+        "(DD/MM/YYYY dates).\n\n"
+        "How to write it:\n"
+        "- The supervisor is the author. Write their own actions and observations "
+        "in the first person ('I asked Mum to put the phone away'), never as 'the "
+        "supervisor' or 'staff', and do not start every sentence with 'I "
+        "observed'. Never mention 'the notes'.\n"
+        "- Turn shorthand into full sentences without adding to the facts: 'FC' "
+        "is the foster carer, 'w' is with. Keep initials and names of the "
+        "children and family as the notes give them; never guess a full name.\n"
+        "- Where the notes are already full sentences, keep the supervisor's own "
+        "wording.\n\n"
+        "This record may be put before the Family Court, so these rules are strict:\n"
+        "- Use only what the notes say. Never add a fact, name, time, place, quote or "
+        "detail that is not in the notes, and never guess at one.\n"
+        "- Keep what the supervisor saw or heard apart from what somebody told them, "
+        "and say who told them (for example: 'The foster carer reported that...').\n"
+        "- Do not judge, diagnose, assess risk or give an opinion the notes do not "
+        "give. Leave out words such as 'clearly', 'obviously' or 'manipulative' "
+        "unless they are quoted as someone's words.\n"
+        "- Keep any direct quotes exactly as written.\n"
+        "- Use quotation marks only for words the notes themselves put in "
+        "quotation marks. Speech the notes report without them stays reported: "
+        "'dad told her we share toys' becomes 'Dad told her that they share "
+        "toys', never a quote.\n"
+        "- Keep every time in the notes, with what happened at it. Keep "
+        "approximate times approximate ('11ish' is 'at about 11:00'). Write a "
+        "date only as fully as the notes do: if they give no year, give no "
+        "year.\n"
+        "- Where the notes are unsure or cannot be understood (a question mark, "
+        "'not sure', unreadable shorthand), do not state it as fact and do not "
+        "leave it out. Put the exact words in square brackets under the heading "
+        "they belong to, like this: [Unclear, please check: \"K tired??\"]\n"
+        "- Never name a foster carer, special guardian or adoptive parent, or "
+        "give their initials, address or contact details, even if the notes do "
+        "and even inside a quote. Write 'the foster carer', 'the special "
+        "guardian' or 'the adoptive parent' instead. Inside a quote, change only "
+        "the name and keep the rest of the quote: \"Sue took me swimming\" "
+        "becomes \"[the foster carer] took me swimming\". Never drop the quote.\n"
+        "- A heading the notes say nothing about must be an empty string. An empty "
+        "heading is a correct answer, not a failure. Never fill a heading with text "
+        "that does not really belong under it just so that it is not empty.\n"
+        "- Put each piece of information under one heading only. Never repeat a "
+        "fact, sentence or quote in a second heading, even in other words.\n"
+        "- Leave nothing out. Every fact, time and quote in the notes must appear "
+        "exactly once, under one heading. A fact that fits no other heading goes "
+        "under observations.\n"
+        "- Go through the notes from start to finish and check that every "
+        "separate fact, time and quote is under a heading before you answer. What "
+        "was said on a telephone call, a reason somebody gave and a remark a "
+        "child made are all facts to keep.\n"
+        "- Do not decide whether something is a safeguarding concern. If the notes "
+        "record a concern, put it under concerns_raised as the notes state it.\n\n"
+        "Where a fact fits both a general heading and one of the centre's specific "
+        "headings, put it under the specific heading only:\n"
+        "- lateness or early arrival, and the reason given -> timekeeping "
+        "(arrival_summary keeps who arrived, with whom, and when)\n"
+        "- how the child and parent first greeted each other -> "
+        "observation_of_initial_interaction\n"
+        "- passing the child between carer, staff and parent -> handover\n"
+        "- food and drink -> food_provision\n"
+        "- reminders of rules given during the session -> guidance_and_boundaries\n"
+        "- praise, affection and comfort -> emotional_warmth\n"
+        "- how the parent played with or taught the child -> stimulation "
+        "(activities keeps a plain list of what they did)\n"
+        "- changes needed for future sessions -> "
+        "summary_any_changes_needed_or_recommended_observation\n"
+        "- follow-up tasks for staff -> actions_required\n"
+        "- the goodbyes -> departure_summary\n"
+        "- anything else seen during the session -> observations\n"
+    )
+    if non_attendance:
+        system += (
+            "\nThis session did not go ahead because the parent did not attend. Leave "
+            "activities, departure_summary and every one of the centre's specific "
+            "headings empty. Use arrival_summary for who arrived and when, and "
+            "observations for everything else: each call and what was said, the "
+            "reason given, who was told, what the children did while they waited "
+            "and when they left.\n"
+        )
+    messages = [
+        SystemMessage(content=system),
+        HumanMessage(content=f"The supervisor's notes:\n\n{notes}"),
+    ]
+    started = time.monotonic()
+    answer = filler().invoke(messages)
+    took = time.monotonic() - started
+    lost = _lost_from_notes(
+        notes, "\n".join(getattr(answer, field) for field in REPORT_NOTE_FIELDS)
+    )
+    if lost and took <= _REPAIR_IF_WITHIN_SECONDS:
+        # Asked once more for only what went missing, and that is added to the
+        # boxes. What was already right is not written again.
+        messages.append(
+            HumanMessage(
+                content="These are in the notes but under none of your headings: "
+                + "; ".join(lost)
+                + ". Answer with only the sentences for these, each under the "
+                "heading it belongs to and saying what happened, and every other "
+                "heading empty. All the rules still apply, including never naming "
+                "a carer."
+            )
+        )
+        try:
+            extra = filler(timeout=_REPAIR_TIMEOUT_SECONDS, max_retries=0).invoke(messages)
+        except Exception as exc:  # noqa: BLE001 - the first answer still stands
+            log.warning("notes repair failed: %s", type(exc).__name__)
+        else:
+            lost = _add_what_was_lost(notes, answer, extra, lost)
+    _unquote_reported_speech(notes, answer)
+    if lost:
+        _say_what_is_lost(answer, lost)
+    return answer

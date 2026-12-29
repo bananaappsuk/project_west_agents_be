@@ -6,6 +6,9 @@ class Settings(BaseServiceSettings):
 
     openai_api_key: str | None = None
     openai_model: str = "gpt-4o-mini"
+    # Reports only: the AI check and "Upload my notes". Mail and voice use
+    # `openai_model`. Override with REPORT_OPENAI_MODEL; empty = `openai_model`.
+    report_openai_model: str = "gpt-6-luna"
     #: The only things a drafted reply may state about the centre. Keep in step
     #: with the CRM's OPENING_TIME, CLOSING_TIME and closed days.
     centre_facts: str = (

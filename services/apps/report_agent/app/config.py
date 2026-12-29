@@ -93,5 +93,14 @@ class Settings(BaseServiceSettings):
     # that would put invented detail in front of a court.
     drafting_minimum_words: int = 40
 
+    # ── Filling the report from a supervisor's notes ────────────────────────
+    #
+    # The notes are sorted into the report's boxes by the agent factory's
+    # `report-agent.notes` agent, which holds the model key -- the same route
+    # the mail and voice agents take, so there is one model key in one place.
+    # The answer is returned to the CRM as a suggestion and is not stored here.
+    agent_factory_url: str = "http://localhost:8002"
+    agent_factory_internal_key: str | None = None
+
 
 settings = Settings()
