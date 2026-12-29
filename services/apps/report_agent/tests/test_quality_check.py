@@ -150,6 +150,20 @@ class TestWhatIsSent:
         assert response.status_code == 200
         assert seen[0]["original_notes"] == ""
         assert seen[0]["session"]["people"] == []
+        # A typed report carries no uploaded report text.
+        assert seen[0]["submitted_report"] == ""
+
+    async def test_an_uploaded_reports_text_reaches_the_factory(self, monkeypatch) -> None:
+        seen = _factory(monkeypatch)
+        body = {"report": {}, "submitted_report": "Handover\nI collected Sam at 10:05."}
+        assert (await _post(body, SECRET)).status_code == 200
+        assert seen[0]["submitted_report"] == "Handover\nI collected Sam at 10:05."
+
+    async def test_an_oversized_uploaded_report_is_refused(self, monkeypatch) -> None:
+        seen = _factory(monkeypatch)
+        body = {"report": {}, "submitted_report": "x" * 60001}
+        assert (await _post(body, SECRET)).status_code == 422
+        assert seen == []
 
 
 class TestTheAnswer:

@@ -35,6 +35,8 @@ from .schemas import (
     NotesRequest,
     QualityCheckRequest,
     QualityCheckResult,
+    TypedNotesDraft,
+    TypedNotesRequest,
 )
 
 log = logging.getLogger("report_agent.api")
@@ -247,6 +249,42 @@ async def fill_from_notes_for_crm(
         len(NotesFill.model_fields),
     )
     return filled
+
+
+@router.post("/draft-from-typed", response_model=TypedNotesDraft)
+async def draft_from_typed_for_crm(
+    payload: TypedNotesRequest,
+    x_request_secret: str = Header(default=""),
+) -> TypedNotesDraft:
+    """Suggest a write-up of what a supervisor typed in the boxes, for the CRM.
+
+    Writes nothing, here or in the CRM: the supervisor compares it with their
+    own text and chooses (architecture row 13). The same shared-secret door as
+    `/fill-from-notes`, failing closed the same way.
+    """
+    expected = settings.crm_request_secret
+    if not expected or not _secret_matches(x_request_secret, expected):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bad request secret")
+
+    typed = {k: v for k, v in payload.boxes.model_dump().items() if v.strip()}
+    try:
+        answer = await agent_client.draft_from_typed(typed, payload.report_type)
+        result = TypedNotesDraft.model_validate(answer)
+    except Exception as exc:  # noqa: BLE001
+        # The kind of failure only, as for `/fill-from-notes`.
+        log.warning("drafting from typed notes failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            "The typed notes could not be written up by the drafting model.",
+        ) from None
+    log.info(
+        "drafted from typed notes: drafted=%s, %d box(es) typed, %d suggested, %d left as typed",
+        result.drafted,
+        len(typed),
+        len(result.suggestions),
+        len(result.kept_as_written),
+    )
+    return result
 
 
 @router.post("/quality-check", response_model=QualityCheckResult)

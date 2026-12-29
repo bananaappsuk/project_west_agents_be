@@ -6,6 +6,9 @@ class Settings(BaseServiceSettings):
 
     openai_api_key: str | None = None
     openai_model: str = "gpt-4o-mini"
+    # Reports only: the AI check and "Upload my notes". Mail and voice use
+    # `openai_model`. Override with REPORT_OPENAI_MODEL; empty = `openai_model`.
+    report_openai_model: str = "gpt-6-luna"
     confidence_threshold: float = 0.6  # below this, the agent flags escalation
     auto_send_confidence_threshold: float = 0.8  # mail agent: at/above this (and non-sensitive), a reply can auto-send
 

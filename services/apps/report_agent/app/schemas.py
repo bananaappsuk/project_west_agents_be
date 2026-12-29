@@ -116,6 +116,30 @@ class NotesFill(BaseModel):
     summary_any_changes_needed_or_recommended_observation: str = ""
 
 
+class TypedNotesRequest(BaseModel):
+    """The observation notes a supervisor typed into the report's boxes."""
+
+    boxes: NotesFill
+    report_type: str | None = Field(default=None, max_length=40)
+
+
+class TypedNotesDraft(BaseModel):
+    """A suggested write-up, shown beside the supervisor's text for them to choose.
+
+    Nothing here is put in a box or saved by itself.
+    """
+
+    #: False when no model was available: nothing was drafted.
+    drafted: bool = False
+    #: New text for each box that would change; empty where all of that box's
+    #: text moves to another box in its group.
+    suggestions: dict[str, str] = Field(default_factory=dict)
+    #: The changed boxes; those text moves between are accepted together.
+    groups: list[list[str]] = Field(default_factory=list)
+    #: Boxes left as typed because the rewrite did not keep every detail.
+    kept_as_written: list[str] = Field(default_factory=list)
+
+
 class GapRead(BaseModel):
     kind: str
     detail: str
@@ -226,6 +250,11 @@ class QualityCheckRequest(BaseModel):
     #: The supervisor's own notes, as uploaded with "Upload my notes". Empty
     #: when the report was typed directly.
     original_notes: str = Field(default="", max_length=50000)
+    #: The text of a completed report the supervisor uploaded as a PDF
+    #: ("Upload a report"), sent instead of typing the boxes. When present, the
+    #: check reads this as the report and the boxes are not used. Empty for a
+    #: typed report, which is checked from its boxes exactly as before.
+    submitted_report: str = Field(default="", max_length=60000)
     session: QualityCheckSession = Field(default_factory=QualityCheckSession)
 
 

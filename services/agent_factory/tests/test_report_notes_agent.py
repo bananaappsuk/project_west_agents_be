@@ -96,6 +96,14 @@ class TestThePromptsRules:
             "Leave nothing out",
             "Never fill a heading with text",
             "put it under the specific heading only",
+            "in the first person",
+            "never guess a full name",
+            "Keep every time in the notes",
+            "if they give no year, give no",
+            "[Unclear, please check:",
+            "Never name a foster carer",
+            "Never drop the quote",
+            "Use quotation marks only for words the notes themselves put in",
         ],
     )
     def test_rule_is_stated(self, rule):
@@ -252,3 +260,142 @@ def test_the_graph_returns_the_boxes_under_analysis(monkeypatch):
     )
     assert result["analysis"]["observations"] == "Played well."
     assert set(result["analysis"]) == set(REPORT_NOTE_FIELDS)
+
+
+# ── nothing in the notes goes missing unsaid ─────────────────────────────────
+
+
+@pytest.fixture
+def model(monkeypatch):
+    """Stands in for ChatOpenAI: gives the answers in turn, records each ask."""
+    import langchain_openai
+
+    class Model:
+        asks: list[dict] = []
+        answers: list = []
+
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def with_structured_output(self, schema, **kwargs):
+            assert schema is ReportNotesFill
+            self.kwargs["structured"] = kwargs
+            return self
+
+        def invoke(self, messages):
+            Model.asks.append({**self.kwargs, "text": messages[-1].content})
+            answer = Model.answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    monkeypatch.setattr(langchain_openai, "ChatOpenAI", Model)
+    monkeypatch.setattr(llm.settings, "openai_api_key", "sk-real-looking")
+    monkeypatch.setattr(llm.settings, "openai_model", "shared-model")
+    monkeypatch.setattr(llm.settings, "report_openai_model", "report-model")
+    return Model
+
+
+NOTES = '10.05 jigsaw. K said "I like this one". 10.30 snack'
+FULL = ReportNotesFill(
+    observations='At 10:05 K did a jigsaw. K said, "I like this one."',
+    food_provision="At 10:30 K had a snack.",
+)
+
+
+def test_a_complete_answer_is_asked_for_once_from_the_report_model(model):
+    model.answers = [FULL.model_copy()]
+    assert fill_report_from_notes({"notes": NOTES}) == FULL
+    assert len(model.asks) == 1
+    assert model.asks[0]["model"] == "report-model"
+    assert "temperature" not in model.asks[0]
+    # gpt-6-luna refuses function calling while it reasons.
+    assert model.asks[0]["structured"] == {"method": "json_schema"}
+
+
+def test_an_empty_report_model_falls_back_to_the_shared_one(model, monkeypatch):
+    monkeypatch.setattr(llm.settings, "report_openai_model", "")
+    model.answers = [FULL.model_copy()]
+    fill_report_from_notes({"notes": NOTES})
+    assert model.asks[0]["model"] == "shared-model"
+
+
+def test_only_what_went_missing_is_added_back(model):
+    model.answers = [
+        ReportNotesFill(observations="At 10:05 K did a jigsaw."),
+        ReportNotesFill(
+            observations='K did a jigsaw at 10.05. K said, "I like this one."',
+            food_provision="At 10:30 K had a snack. K was happy.",
+        ),
+    ]
+    result = fill_report_from_notes({"notes": NOTES})
+    assert result == ReportNotesFill(
+        observations='At 10:05 K did a jigsaw. K said, "I like this one."',
+        food_provision="At 10:30 K had a snack.",
+    )
+    assert "10.30" in model.asks[1]["text"]
+    assert "10.05" not in model.asks[1]["text"]
+    # Bounded, so both answers fit in the report agent's 90 seconds.
+    assert model.asks[1]["timeout"] == llm._REPAIR_TIMEOUT_SECONDS
+    assert llm._REPAIR_IF_WITHIN_SECONDS + llm._REPAIR_TIMEOUT_SECONDS < 90
+
+
+@pytest.mark.parametrize("second", [ReportNotesFill(), RuntimeError("model down")])
+def test_what_is_still_missing_is_said_in_the_draft(model, second):
+    model.answers = [ReportNotesFill(observations="At 10:05 K did a jigsaw."), second]
+    result = fill_report_from_notes({"notes": NOTES})
+    assert result.observations == (
+        "At 10:05 K did a jigsaw. [Please check: the time 10.30 and something "
+        "that was said in your notes may be missing here.]"
+    )
+
+
+def test_a_slow_first_answer_is_not_asked_again_but_still_says_so(model, monkeypatch):
+    monkeypatch.setattr(llm, "_REPAIR_IF_WITHIN_SECONDS", -1.0)
+    model.answers = [ReportNotesFill(observations="At 10:05 K did a jigsaw.")]
+    assert "[Please check:" in fill_report_from_notes({"notes": NOTES}).observations
+    assert len(model.asks) == 1
+
+
+@pytest.mark.parametrize(
+    ("notes", "text", "lost"),
+    [
+        ("came 1.55pm", "Arrived at 13:55.", []),
+        ("came 9.40", "Arrived at 09:40.", []),
+        ("came 9.40", "Arrived at 09:45.", ["9.40"]),
+        ("paid £2.50, on 04.01.2027", "", []),
+        ('"Jane made me pancakes"', '"[the foster carer] made me pancakes"', []),
+        ("\u201cI don\u2019t want to go\u201d", '"I don\'t want to go."', []),
+        ('"I had it first"', "K shouted.", ['"I had it first"']),
+        ("", "anything 10:00", []),
+    ],
+)
+def test_what_counts_as_lost(notes, text, lost):
+    assert llm._lost_from_notes(notes, text) == lost
+
+
+def test_a_missing_quote_is_not_repeated_in_case_it_names_a_carer(model):
+    model.answers = [ReportNotesFill(), ReportNotesFill()]
+    result = fill_report_from_notes({"notes": 'Leo: "I love you Jane"'})
+    assert "Jane" not in result.observations
+    assert "something that was said" in result.observations
+
+
+@pytest.mark.parametrize(
+    ("notes", "drafted", "expected"),
+    [
+        # Reported speech keeps its words and loses the marks.
+        ("mum told him we dont push", 'Mum said, "we dont push".', "Mum said, we dont push."),
+        # Really quoted in the notes, in any style of mark: left alone.
+        ('A said "hi mum"', 'A said, "Hi Mum."', 'A said, "Hi Mum."'),
+        ("A said 'I don't like peas'", 'A said "I don\'t like peas".', 'A said "I don\'t like peas".'),
+        ("A said \u201chi mum\u201d", 'A said "hi mum".', 'A said "hi mum".'),
+        # A carer's name taken out does not make it a different quote.
+        ('"Jane made me pancakes"', '"[the foster carer] made me pancakes"', '"[the foster carer] made me pancakes"'),
+        # The supervisor's prompt to check is not speech.
+        ("A upset??", '[Unclear, please check: "A upset??"]', '[Unclear, please check: "A upset??"]'),
+    ],
+)
+def test_only_what_the_notes_quoted_is_in_quotation_marks(model, notes, drafted, expected):
+    model.answers = [ReportNotesFill(observations=drafted)]
+    assert fill_report_from_notes({"notes": notes}).observations == expected
