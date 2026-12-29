@@ -127,6 +127,11 @@ class _Recording:
         # suggestion is only stored over another suggestion, never over a
         # coordinator's confirmed case.
         self.crm_case = None
+        # Read before the submission and written after it, so like `crm_case`
+        # it has to exist on the stub rather than only being assigned. The
+        # handler reads it to decide whether a proposal has already been
+        # raised for this call; None means none has.
+        self.proposals_raised = None
 
 
 class _Session:
@@ -347,8 +352,8 @@ async def test_shadow_mode_leaves_the_crm_columns_alone(crm, analysed):
 async def test_the_recorded_definition_reuses_and_never_submits(crm, analysed):
     """What `pipeline._run` starts: no second model call, no CRM submission.
 
-    The pairing is enforced in `build_definitions`, because eleven of the
-    thirteen analysis keys `after_call_analysis` reads are never persisted -- a
+    The pairing is enforced in `build_definitions`, because twelve of the
+    fourteen analysis keys `after_call_analysis` reads are never persisted -- a
     definition that both reused and submitted would send a referral with the
     children missing from it.
     """

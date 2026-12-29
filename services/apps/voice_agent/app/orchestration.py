@@ -61,7 +61,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .db import SessionLocal
-from .models import Recording
+from .models import UPLOADED_AGENT, Recording
 
 log = logging.getLogger("voice_agent.orchestration")
 
@@ -292,13 +292,17 @@ def audit_sink() -> FanOutAuditSink:
 # One step, not three, and the reason is a hard constraint rather than a
 # preference.
 #
-# `crm_sync.after_call_analysis` reads thirteen keys off the analysis dict:
-# case_ref, child_lives_with, children, help_needed, intent, meeting_reference,
-# preferred_start_at, referrer_name, referrer_type, relationship_to_child,
-# requesting_adult_name, service_requested, summary. Only `intent` and `summary`
-# are persisted on the `Recording` row. The other eleven -- which include a
-# child's name, who that child lives with, and the requesting adult's name --
-# exist nowhere but the live analysis dict.
+# `crm_sync.after_call_analysis` reads fourteen keys off the analysis dict:
+# case_ref, child_lives_with, children, commitments, help_needed, intent,
+# meeting_reference, preferred_start_at, referrer_name, referrer_type,
+# relationship_to_child, requesting_adult_name, service_requested, summary.
+# Only `intent` and `summary` are persisted on the `Recording` row. The other
+# twelve -- which include a child's name, who that child lives with, and the
+# requesting adult's name -- exist nowhere but the live analysis dict.
+#
+# `commitments` was the fourteenth and strengthens the argument rather than
+# complicating it: every commitment carries a verbatim `quote` from the call,
+# which is the most directly disclosing content the analysis produces.
 #
 # A workflow hands a value from one step to the next through `StepResult` output,
 # and the engine persists that output in `workflow_steps.output` and mirrors it
@@ -314,7 +318,7 @@ def audit_sink() -> FanOutAuditSink:
 # of the run, not of how finely it is sliced.
 #
 # This supersedes the readiness plan's three-step sketch, which was written
-# before the thirteen keys were traced.
+# before those keys were traced.
 
 INTAKE = "voice.intake"
 INTAKE_SHADOW = "voice.intake.shadow"
@@ -409,7 +413,7 @@ def build_handlers(*, session_factory=None):
     """
     from platform_orchestration import HandlerRegistry, StepResult
 
-    from . import agent_client, crm_sync
+    from . import agent_client, commitments, crm_sync, proposal_log
 
     sessions = session_factory or SessionLocal
     handlers = HandlerRegistry()
@@ -434,6 +438,10 @@ def build_handlers(*, session_factory=None):
             if recording is None:
                 return StepResult.fail("no recording %s" % ctx.subject_ref)
             payload = {f: getattr(recording, f, "") or "" for f in CALL_PAYLOAD_FIELDS}
+            if payload["agent"] == UPLOADED_AGENT:
+                # A filename is not who rang. Left empty, the CRM shows the
+                # name the caller gave on the call, or none.
+                payload["caller"] = ""
             # Read here but kept out of `payload`, which is what goes to the
             # model: a storage key has no business in a prompt, and
             # CALL_PAYLOAD_FIELDS is asserted against the pipeline's own
@@ -501,7 +509,21 @@ def build_handlers(*, session_factory=None):
         # what the pipeline does today.
         crm_status, crm_reference, activity_ref = "none", None, None
         suggestions: list[dict] = []
+        # Which proposal kinds this row has already had raised, and which this
+        # run raises. Read before the submission and written after it, in the
+        # transaction below, because POST /intake/proposal does not
+        # deduplicate: without this, re-running the backlog asks every
+        # unresolved question again. See app/proposal_log.py.
+        #
+        # A separate read rather than reading it off the row fetched below,
+        # because that fetch happens after the submission and the guard has to
+        # be known before it. One primary-key get, on a path that has just
+        # spent several seconds in a model.
+        newly_raised: list[str] = []
         if submit:
+            async with sessions() as session:
+                before = await session.get(Recording, ctx.subject_ref)
+                already_raised = before.proposals_raised if before else None
             (
                 crm_status,
                 crm_reference,
@@ -513,6 +535,8 @@ def build_handlers(*, session_factory=None):
                 recording_key=recording_key,
                 call_started_at=call_started_at,
                 direction=direction,
+                already_raised=already_raised,
+                on_raised=newly_raised.append,
             )
 
         async with sessions() as session:
@@ -536,6 +560,16 @@ def build_handlers(*, session_factory=None):
             # because `safe_output` is a whitelist and a child's name has no
             # business in the run audit trail. See `extracted` on models.py.
             recording.extracted = crm_sync.identity_of(analysis)
+            # What either side said they would do. Written to the row and
+            # nowhere else, for the same reason as `extracted` above: a
+            # commitment quotes what was said, so it carries the same names and
+            # has the same business staying out of the run audit trail.
+            #
+            # Not routed through `crm_sync`: a commitment is not an identifier,
+            # and nothing about it is submitted anywhere yet. Recording it is
+            # the whole of this step -- what a coordinator is shown, and what
+            # the daily review reads, each come later.
+            recording.commitments = commitments.commitments_of(analysis)
             if submit:
                 recording.crm_status = crm_status
                 recording.crm_reference = crm_reference
@@ -548,6 +582,14 @@ def build_handlers(*, session_factory=None):
                 existing = recording.crm_case or {}
                 if existing.get("status") != "confirmed":
                     recording.crm_case = crm_sync.suggested_case(suggestions)
+                # What was actually raised this run, recorded so the next
+                # analysis of this call does not raise it again. Only kinds
+                # that reached the CRM are here: a refused proposal is left
+                # unmarked on purpose, so it is retried rather than lost.
+                for kind in newly_raised:
+                    recording.proposals_raised = proposal_log.with_raised(
+                        recording.proposals_raised, kind
+                    )
                 # Deliberately absent from the StepResult below: `safe_output`
                 # is a whitelist and a family name has no business in the run
                 # audit trail, exactly as for `extracted`.
@@ -609,7 +651,7 @@ def build_definitions(handlers):
         (INTAKE_RECORDED, False, True),
     ):
         # Enforced rather than trusted: a definition that reuses the persisted
-        # analysis cannot submit, because eleven of the thirteen keys
+        # analysis cannot submit, because twelve of the fourteen keys
         # `after_call_analysis` reads are never persisted. A pairing of
         # reuse+submit would send a referral with a child missing from it.
         if reuse and submit:

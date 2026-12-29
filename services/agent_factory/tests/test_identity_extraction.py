@@ -413,3 +413,92 @@ def test_without_the_email_a_stated_address_is_still_checked_for_shape():
     broken = _mail(caller_email_stated="not an address")
     _tidy_writer_identity(broken)
     assert broken.caller_email_stated == ""
+
+
+# ── a date is not a case reference ──────────────────────────────────────────
+#
+# From the same live sample as the tests above: 11 recordings carried
+# `mentioned_references`, 18 values between them, not one of them a case
+# reference. Nine were dates. These assert the narrow filter that removes
+# those nine shapes and, just as importantly, that it removes nothing else --
+# the field is submitted to the CRM, and whether matching reads it is still an
+# open question, so everything that could be a reference read back imperfectly
+# has to survive.
+
+DATES_THAT_GO = [
+    "15",
+    "15th",
+    "24th",
+    "17th of November",
+    "17 November",
+    "17 Nov",
+    "17 Nov.",
+    "17th of November 2026",
+    "November 17th",
+    "Nov 17",
+    "Nov 17, 2026",
+    "3rd of Sept",
+]
+
+REFERENCES_THAT_STAY = [
+    "PW-2026-0075",          # Project West's own format
+    "FD20P00123",            # a court reference
+    "345",                   # three digits: too long to be a day
+    "19-9",                  # a date to a human, a reference in shape
+    "Hammersmith and Fulham",
+    "CAFCAS",                # a misheard CAFCASS
+    "court order",
+    "May",                   # a month alone names no day, so it is not a date
+]
+
+
+@pytest.mark.parametrize("value", DATES_THAT_GO)
+def test_a_date_alone_is_dropped_from_a_call(value):
+    result = analysis(mentioned_references=[value])
+    _tidy_identity(result, {"phone": "", "transcript": ""})
+    assert result.mentioned_references == []
+
+
+@pytest.mark.parametrize("value", REFERENCES_THAT_STAY)
+def test_anything_that_could_be_a_reference_survives_a_call(value):
+    result = analysis(mentioned_references=[value])
+    _tidy_identity(result, {"phone": "", "transcript": ""})
+    assert result.mentioned_references == [value]
+
+
+@pytest.mark.parametrize("value", DATES_THAT_GO)
+def test_a_date_alone_is_dropped_from_an_email(value):
+    from app.llm import _tidy_writer_identity
+
+    result = _mail(mentioned_references=[value])
+    _tidy_writer_identity(result, {"fromEmail": "writer@example.com"})
+    assert result.mentioned_references == []
+
+
+@pytest.mark.parametrize("value", REFERENCES_THAT_STAY)
+def test_anything_that_could_be_a_reference_survives_an_email(value):
+    from app.llm import _tidy_writer_identity
+
+    result = _mail(mentioned_references=[value])
+    _tidy_writer_identity(result, {"fromEmail": "writer@example.com"})
+    assert result.mentioned_references == [value]
+
+
+def test_the_date_filter_leaves_the_real_reference_beside_it():
+    """The shape that matters most: a caller who gives a reference *and* a date
+    in one breath. Dropping the date must not cost the reference, and the order
+    of what is left must be the order it was said in."""
+    result = analysis(
+        mentioned_references=["17th of November", "PW-2026-0075", "24th"],
+    )
+    _tidy_identity(result, {"phone": "", "transcript": ""})
+    assert result.mentioned_references == ["PW-2026-0075"]
+
+
+def test_names_are_not_filtered_by_shape():
+    """`mentioned_names` goes through the same loop and must not be touched by
+    this. A filter there could drop a real surname and buys nothing: a name is
+    never submitted as an identifier the CRM looks up."""
+    result = analysis(mentioned_names=["24th", "Fictional Child"])
+    _tidy_identity(result, {"phone": "", "transcript": ""})
+    assert result.mentioned_names == ["24th", "Fictional Child"]

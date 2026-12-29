@@ -67,6 +67,26 @@ class _Crm:
         self.calls.append(("activity", payload))
         return {"activity_ref": "PW-A-0001", "duplicate": False}
 
+    async def submit_proposal(self, payload):
+        # Also not gated by `fail`. A proposal is raised after the submission
+        # has already been decided, so a CRM that refused the submission is
+        # exactly the state in which this must still be seen to behave --
+        # and `_propose_follow_ups` swallowing its own failures means a double
+        # that raised here would prove nothing either way.
+        self.calls.append(("proposal", payload))
+        return {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "kind": payload.get("kind"),
+            "status": "AWAITING_DECISION",
+            "proposed_by": "voice-agent",
+            "message": "Put to the team for a decision. Nothing has been changed.",
+        }
+
+    def bodies(self, kind: str) -> list[dict]:
+        """Every payload of one kind, in order. `body` returns only the first,
+        and a call can now raise more than one proposal."""
+        return [p for k, p in self.calls if k == kind]
+
     def kinds(self) -> list[str]:
         return [k for k, _ in self.calls]
 

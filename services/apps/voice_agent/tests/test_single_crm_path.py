@@ -34,6 +34,12 @@ CLIENT_FUNCTIONS = {
     "submit_communication",
     "submit_change_request",
     "submit_activity",
+    # Creates nothing in the CRM, and still belongs here. A module that raised
+    # its own proposals would be deciding what a coordinator is asked to
+    # approve without going through the one place that knows what was already
+    # submitted for this call -- which is how the queue fills with follow-ups
+    # for a contact that never reached the CRM at all.
+    "submit_proposal",
 }
 
 
@@ -154,14 +160,11 @@ def test_the_retry_endpoint_goes_through_the_workflow():
     )
 
 
-def test_the_upload_endpoint_still_does_not_submit():
-    """Pre-existing behaviour, preserved rather than tidied.
-
-    `POST /recordings/upload` analyses an uploaded file and has never submitted
-    it to the CRM. That asymmetry is not this change's business, and quietly
-    "fixing" it would start sending referrals that were never sent before.
-    """
+def test_an_uploaded_call_is_filed_through_the_workflow():
+    """An upload used to be analysed and then stop, so a safeguarding concern on
+    it never reached the office. It now takes the same path as a synced call,
+    and still never submits inline."""
     source = (APP / "api.py").read_text(encoding="utf-8")
-    assert "agent_client.analyze_call" in source, "upload still analyses"
+    assert "pipeline.process_recording(" in source
     calls = [c for c in _calls(APP / "api.py") if c.endswith("after_call_analysis")]
-    assert not calls, "the upload path must not have gained a submission"
+    assert not calls, "the upload path must not submit outside the workflow"

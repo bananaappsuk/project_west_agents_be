@@ -11,13 +11,13 @@ from __future__ import annotations
 import logging
 import re
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from .config import settings
-from . import taxonomy
+from . import reply_facts, taxonomy
 
 log = logging.getLogger("agent_factory")
 
@@ -113,6 +113,102 @@ class ReferralChild(BaseModel):
     named model — not a free-form dict — can do), so this is spelled out explicitly."""
     name: str = ""
     age: str = ""
+
+
+class Commitment(BaseModel):
+    """One thing somebody said they would do, and by when.
+
+    A named model for the same reason as `ReferralChild`: OpenAI's
+    structured-output mode requires every nested object in the schema to declare
+    `additionalProperties: false`, which a free-form dict cannot.
+
+    This is the raw material for the Case Management capabilities that act on
+    what *should* happen rather than on what arrived -- a commitment given on a
+    call or in an email is the thing a follow-up is later measured against. It is
+    extracted here, beside the identifiers, because this is the only place that
+    reads the words themselves.
+
+    `quote` is what makes the rest of it checkable, and is not decoration. A
+    commitment is an assertion about something a person said; without the words
+    it came from, a coordinator cannot tell a real promise from a model's
+    inference about one, and `_tidy_commitments` drops any entry whose quote
+    cannot be found in the source. That is the same trade every guard in this
+    file makes: a blank is harmless, an invention is acted on.
+    """
+
+    what: str = Field(
+        default="",
+        description=(
+            "The action promised, in a few words and in the third person — "
+            "'confirm the Friday session time', 'send the contact details'."
+        ),
+    )
+    owner: Literal["US", "THEM", "UNCLEAR"] = Field(
+        default="UNCLEAR",
+        description=(
+            "Who owes it. US when Project West or its staff member promised it, "
+            "THEM when the caller or correspondent did, UNCLEAR when the words "
+            "do not settle it. Do not guess from who is more likely to act."
+        ),
+    )
+    owner_name: str = Field(
+        default="",
+        description=(
+            "The name of the specific person who owes it, if one was said. "
+            "Empty otherwise — never the organisation's name."
+        ),
+    )
+    due: str = Field(
+        default="",
+        description=(
+            "ISO 8601 date the commitment is due (YYYY-MM-DD), worked out from "
+            "the date given above for this message. Empty when no time was "
+            "given at all — do not invent one, and do not treat 'soon' or "
+            "'shortly' as a date."
+        ),
+    )
+    quote: str = Field(
+        default="",
+        description=(
+            "The words the commitment came from, copied EXACTLY from the text "
+            "above — the shortest span that still contains the promise. An "
+            "entry whose quote is not found verbatim in the source is discarded."
+        ),
+    )
+
+
+#: The commitments instruction, shared verbatim by both prompts.
+#:
+#: One constant rather than two passages, unlike the identity instructions above
+#: it, and for a reason `case_review` makes in the services: a coordinator who
+#: reads the call queue and then the email queue must be shown the same
+#: judgement. What counts as a promise does not differ between a sentence
+#: somebody typed and a sentence a transcriber heard; where the words come from
+#: is already said by the prompt around it.
+_COMMITMENT_PROMPT = (
+    "\n\nSeparately again, and for EVERY message whatever its intent, fill in "
+    "`commitments`: everything either side said they would do. One entry per "
+    "promise:\n"
+    "- what: the action, in a few words.\n"
+    "- owner: US when Project West or its staff member promised it, THEM when "
+    "the other party did, UNCLEAR when the words do not settle it. Do not work "
+    "it out from who would usually do such a thing.\n"
+    "- owner_name: the name of the person who owes it, if one was given. Blank "
+    "otherwise, and never an organisation.\n"
+    "- due: the date it is due, as YYYY-MM-DD, worked out from the date given "
+    "above and from nothing else — you do not otherwise know what today is. "
+    "Blank when no time was given at all: 'soon', 'shortly' and 'as soon as "
+    "possible' are not dates.\n"
+    "- quote: the words the promise came from, copied EXACTLY — the shortest "
+    "span that still contains it.\n"
+    "An entry whose quote is not found word-for-word in the text is thrown "
+    "away, so copy it rather than tidy or paraphrase it. Only an undertaking "
+    "counts: \"I'll confirm the time on Friday\" is a commitment, \"we usually "
+    "confirm on Fridays\" is not, and neither is a question about whether "
+    "something will happen. An empty list is the right answer for most "
+    "messages. A promise nobody made is worse than none at all — it becomes a "
+    "task somebody chases."
+)
 
 
 class CrmFields(BaseModel):
@@ -226,6 +322,18 @@ class MailAnalysis(CrmFields, WriterIdentity):
     needs_reply: bool = Field(description="Whether this email warrants a reply to the sender")
     suggested_reply: str = Field(default="", description="A drafted reply if one is needed, else empty")
     confidence: float = Field(ge=0.0, le=1.0, description="0-1 confidence in the classification")
+    #: Declared here and on `CallAnalysis` rather than on the shared `CrmFields`,
+    #: the same way the identity fields are. Putting it on `CrmFields` would mean
+    #: one description, written for one channel, reaching both -- and what counts
+    #: as a promise reads differently in a sentence somebody typed and a sentence
+    #: a transcriber heard. Each agent asks in its own wording; the shape is one.
+    commitments: list[Commitment] = Field(
+        default_factory=list,
+        description=(
+            "Everything either side said they would do, with the words it came "
+            "from. Empty list when the email promises nothing."
+        ),
+    )
 
 
 def _is_real_key() -> bool:
@@ -259,6 +367,11 @@ def analyze_email(email: dict) -> MailAnalysis:
     # it a stated address cannot be told from the sender's own and is kept, which
     # is the harmless direction for a field a coordinator reads.
     _tidy_writer_identity(result, email)
+    # Checked against the same `text` the reference guards above used, so a quote
+    # is matched against subject and body together -- a promise made in a subject
+    # line is still a promise.
+    _tidy_commitments(result, text, _email_day(email))
+    result.suggested_reply = reply_facts.tidy(result.suggested_reply)
     return result
 
 
@@ -342,9 +455,19 @@ def _analyze_llm(email: dict) -> MailAnalysis:
         "references in formats that are not Project West's own.\n"
         "Copy these only from the message. An invented name or date of birth is "
         "worse than a blank: it is evidence a coordinator may act on."
+        + _COMMITMENT_PROMPT
+        + reply_facts.prompt_block()
     )
+    # The day the email arrived, written out in full, for the same reason the
+    # call prompt carries the day of the call: a model asked to date "by Friday"
+    # has nothing to count from otherwise. Left out when the record has no usable
+    # date, rather than guessed -- `_tidy_commitments` then drops any due date
+    # that comes back, because one that cannot be checked is not one to act on.
+    day = _email_day(email)
+    when = f"Received on: {_written_day(day)}\n" if day else ""
     human = (
         f"From: {email.get('from')} <{email.get('fromEmail')}>\n"
+        f"{when}"
         f"Subject: {email.get('subject')}\n\n{email.get('body')}"
     )
     return analyzer.invoke([SystemMessage(content=system), HumanMessage(content=human)])
@@ -499,6 +622,15 @@ class CallAnalysis(CrmFields, CallerIdentity):
     needs_reply: bool = Field(description="Whether a follow-up reply to the customer is warranted")
     suggested_reply: str = Field(default="", description="A drafted reply if one is needed, else empty")
     confidence: float = Field(ge=0.0, le=1.0, description="0-1 confidence in the classification")
+    #: See the note on `MailAnalysis.commitments`: declared on each agent rather
+    #: than on the shared `CrmFields`, so each can be asked in its own wording.
+    commitments: list[Commitment] = Field(
+        default_factory=list,
+        description=(
+            "Everything either side said they would do, with the words it came "
+            "from. Empty list when nothing was promised on the call."
+        ),
+    )
 
 
 def analyze_call(call: dict) -> CallAnalysis:
@@ -521,6 +653,12 @@ def analyze_call(call: dict) -> CallAnalysis:
         result.intent = "NONE"
     _tidy_identity(result, call)
     _tidy_schedule(result, call)
+    # Checked against the transcript alone. A commitment can only be evidenced by
+    # words that were said, and the "Caller: name (number)" context line at the
+    # top of the prompt is not that -- quoting it back is the failure this file's
+    # first tests were written for.
+    _tidy_commitments(result, text, _call_day(call))
+    result.suggested_reply = reply_facts.tidy(result.suggested_reply)
     return result
 
 
@@ -563,6 +701,71 @@ _ORG_MAILBOXES = frozenset({
     "reception", "accounts", "finance", "bookings", "noreply", "no-reply",
     "donotreply", "mail", "team",
 })
+
+
+#: Month names as a caller says them, long and short, for `_is_only_a_date`.
+#: "sept" as well as "sep" because both are said and written.
+_MONTH_WORDS = (
+    "january|february|march|april|may|june|july|august|september|october"
+    "|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec"
+)
+
+#: A `mentioned_references` value that is a date and nothing else.
+#:
+#: Three shapes, and only these three: a bare day ("15", "24th"), a day with a
+#: month ("17th of November", "17 Nov 2026"), and a month with a day
+#: ("November 17th"). A trailing year is allowed on the two that name a month,
+#: and a trailing full stop on an abbreviation ("17 Nov.").
+#:
+#: Deliberately narrow. The field is submitted to the CRM inside
+#: `identity_of`'s payload, and whether case matching *reads* it is an open
+#: question with the CRM team -- so this removes only values that cannot be a
+#: case reference under any answer to that question. A date is one of those: no
+#: reference format in use here, Project West's `PW-YYYY-NNNN` or a court's
+#: `FD20P00123` or a local authority's own, can be spelled as a bare day or a
+#: day and a month.
+#:
+#: What it deliberately does NOT remove, pending that answer: three-or-more
+#: digit numbers ("345"), hyphenated numbers ("19-9" -- a date to a human, a
+#: reference in shape), place names ("Hammersmith and Fulham") and misheard
+#: organisations ("CAFCAS"). All four are junk in the sample read on 16
+#: December, and all four could be a reference read back imperfectly, which is
+#: the one thing this must not throw away. Widen it when the CRM team says what
+#: matching reads; do not widen it on the strength of the sample alone.
+_DATE_ONLY_RE = re.compile(
+    r"""^(?:
+          \d{1,2}(?:st|nd|rd|th)?
+        | \d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:""" + _MONTH_WORDS + r""")\.?
+          (?:,?\s+\d{4})?
+        | (?:""" + _MONTH_WORDS + r""")\.?\s+\d{1,2}(?:st|nd|rd|th)?
+          (?:,?\s+\d{4})?
+    )$""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _is_only_a_date(text: str) -> bool:
+    """Whether this `mentioned_references` value is a date and nothing more.
+
+    Separated from the loops that call it so both agents ask one question, and
+    so the shapes it accepts can be read without reading a loop. Only
+    `mentioned_references` is passed through it: a name is never a date, and a
+    filter over `mentioned_names` could drop a real surname for no gain.
+
+    Why this exists (Verified, read-only query over live data, 16 December):
+    11 recordings carried `mentioned_references`, 18 values between them, and
+    not one was a case reference. Nine were dates -- "17th of November",
+    "15th", "24th". The prompt asks for "any reference, code or number quoted
+    that might identify a case", and "number" plus "might" is what collects
+    them.
+
+    The prompt is the other half of this fix and is intentionally left alone:
+    a model told to be stricter is a model that may also drop the genuine
+    reference said in the same breath, whereas a filter here is exact about
+    what it removes and can be read by the next person who wonders why a date
+    went missing.
+    """
+    return bool(_DATE_ONLY_RE.fullmatch((text or "").strip()))
 
 
 def _spoken_form(text: str) -> str:
@@ -727,6 +930,8 @@ def _tidy_identity(result: CallAnalysis, call: dict | None = None) -> None:
             key = text.casefold()
             if not text or key in seen:
                 continue
+            if field == "mentioned_references" and _is_only_a_date(text):
+                continue
             seen.add(key)
             out.append(text)
             if len(out) >= _IDENTITY_MAX_ITEMS:
@@ -786,6 +991,8 @@ def _tidy_writer_identity(result: "MailAnalysis", email: dict | None = None) -> 
             key = text.casefold()
             if not text or key in seen:
                 continue
+            if field == "mentioned_references" and _is_only_a_date(text):
+                continue
             seen.add(key)
             out.append(text)
             if len(out) >= _IDENTITY_MAX_ITEMS:
@@ -811,6 +1018,18 @@ def _call_day(call: dict | None) -> date | None:
         return date.fromisoformat(raw)
     except ValueError:
         return None
+
+
+def _email_day(email: dict | None) -> date | None:
+    """The day the email arrived, from the record and never from the words.
+
+    The mail agent sends `receivedAt` as a full ISO instant (`graph_client`,
+    `mail_client`), so this goes through `_as_day` rather than parsing a bare
+    date like `_call_day` does. None when the key is absent or unparseable,
+    which means a commitment's due date has nothing to be checked against and
+    is dropped -- the same answer the reschedule guard gives.
+    """
+    return _as_day(str((email or {}).get("receivedAt") or ""))
 
 
 def _written_day(day: date) -> str:
@@ -887,6 +1106,222 @@ def _tidy_schedule(result: CallAnalysis, call: dict | None = None) -> None:
     day = _call_day(call)
     if asked is None or day is None or asked < day:
         result.preferred_start_at = ""
+
+
+# ── commitments ─────────────────────────────────────────────────
+#
+# What either side said they would do. Its own guard for the same reason the
+# reschedule date has one: the value is meant to be acted on later, by something
+# that will not have the transcript in front of it.
+
+
+#: At most this many commitments from one message. A call that genuinely
+#: contains more than ten promises is a call a coordinator needs to read, not a
+#: list to tick through, and a model looping on a long transcript is the likelier
+#: cause of a list this long.
+_COMMITMENT_MAX_ITEMS = 10
+
+#: Length caps. `what` and `quote` are prose and need room -- a quote has to be
+#: long enough to contain the promise -- but neither is a paragraph.
+_COMMITMENT_MAX_WHAT = 200
+_COMMITMENT_MAX_QUOTE = 400
+
+
+#: Weekday names, in `date.weekday()`'s numbering.
+_WEEKDAYS = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
+
+#: A weekday used as a deadline, in the quote the promise was taken from.
+#:
+#: Only `by` and `before`, and deliberately not `on`. The difference is not
+#: pedantry: this centre runs weekly Family Time sessions on fixed weekdays, so
+#: "the Friday session" and "the contact on Friday" name *the session* and not
+#: a deadline, and they are among the commonest phrases in this material. "By
+#: Friday" is a deadline in almost every sentence it appears in; "on Friday" is
+#: a deadline in some and a session in others, and only a reader of the whole
+#: context can tell which. So the ambiguous preposition is left to the model,
+#: which has that context, and the unambiguous one is settled here, which does
+#: not need it.
+#:
+#: `next` and `following` are absent for the same reason, and it is the one the
+#: guard below already recorded: "next Friday" is ambiguous in English before it
+#: is ambiguous to a model -- on a Wednesday it means this coming Friday to some
+#: speakers and the Friday after to others. A pattern cannot settle what the
+#: language does not, so those phrasings fall through to the model's answer and
+#: the date check that follows it.
+_DEADLINE_WEEKDAY_RE = re.compile(
+    r"\b(?:by|before)\s+(?:the\s+)?(?:end\s+of\s+)?(?:this\s+)?"
+    r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+    re.IGNORECASE,
+)
+
+
+def _deadline_weekday(quote: str, day: date) -> date | None:
+    """The date a weekday deadline in `quote` names, counting from `day`.
+
+    The same move `_find_case_ref` makes, and for the same reason the comment at
+    the top of this file gives for re-deriving `case_ref` by regex: where a
+    pattern can settle something exactly, trusting a model to settle it is a
+    choice to be wrong occasionally for no gain. "By Friday" said on a Wednesday
+    is arithmetic, not judgement.
+
+    It is arithmetic the model was measurably getting wrong. Asked six times for
+    "I will confirm by Friday" on Wednesday 2 December 2026, it answered
+    2026-12-04 five times and 2026-12-02 -- the day of the message itself --
+    once; asked for "by Thursday" it returned nothing at all. Neither error is
+    catchable downstream, because a deadline of "today" and a missing deadline
+    are both things a real promise can have.
+
+    None, meaning "leave it to the model", in three cases, each because the
+    words do not settle it rather than because this is unfinished:
+
+      * **No `by`/`before` weekday in the quote.** Including the case where a
+        weekday is there under some other preposition; see the pattern above.
+
+      * **More than one weekday named.** "Confirm by Thursday and send the
+        notes by Monday" is one quote behind two promises with two deadlines,
+        and nothing here can tell which of them this entry is. The model has the
+        `what` to go on and this does not.
+
+      * **The deadline falls on the day the message was sent.** "By Friday"
+        said on a Friday is either today or the Friday a week away, and English
+        does not say which. Resolving it would be this function inventing a rule
+        nobody agreed to, on the one day of the week where it is most likely to
+        be wrong.
+
+    What comes back is always strictly after `day`, so it satisfies rule 3 of
+    `_tidy_commitments` by construction rather than by being checked.
+    """
+    names = {m.group(1).lower() for m in _DEADLINE_WEEKDAY_RE.finditer(quote or "")}
+    if len(names) != 1:
+        return None
+    ahead = (_WEEKDAYS[names.pop()] - day.weekday()) % 7
+    return day + timedelta(days=ahead) if ahead else None
+
+
+def _normalised(text: str) -> str:
+    """Whitespace collapsed and case folded, for comparing a quote to its source.
+
+    Not a general text cleaner: it exists so that a quote broken across a line
+    in an email body, or re-spaced by a transcriber, still matches the words it
+    was taken from. Punctuation is deliberately left alone -- a model that
+    changed the punctuation changed the words, and that is a difference worth
+    failing on.
+    """
+    return " ".join((text or "").split()).casefold()
+
+
+def _tidy_commitments(
+    result: "CallAnalysis | MailAnalysis",
+    source_text: str,
+    day: date | None = None,
+) -> None:
+    """Drop commitments the message does not support, in place.
+
+    Four rules, in this order, and the first is the one that matters:
+
+      1. **The quote has to be in the source.** A commitment is an assertion
+         that a person said something. The model is asked for the words
+         verbatim, and anything whose words are not there is discarded rather
+         than kept with a note -- an unevidenced commitment is exactly the thing
+         a coordinator would have to go back to the recording to check, which is
+         the work this is supposed to save. Whitespace and case are forgiven
+         (see `_normalised`); punctuation is not.
+
+      2. **Something has to be promised.** An entry with no `what` describes
+         nothing, whatever else it carries.
+
+      3. **A due date must parse, and must not precede the message.** Same test
+         as `_tidy_schedule`, and the same reasoning: a date behind the day the
+         thing was said is not a near miss, it is an impossibility, and it is
+         the one error catchable without knowing what was meant.
+
+         The difference from `_tidy_schedule` is deliberate: a bad date here
+         blanks *the date*, not the commitment. A reschedule with no time is
+         useless, but "they will send the notes" with no date is still a
+         commitment worth tracking -- it simply has no deadline to monitor
+         against, which a coordinator can see and supply.
+
+      4. **The list is capped and the text trimmed.** As with the identifiers
+         above.
+
+    `day` is the day the message happened, from the record and never from the
+    words. None means rule 3 has nothing to compare against, so a stated date is
+    dropped -- the same answer every other guard in this file gives to something
+    it cannot check.
+
+    Duplicates are not collapsed. Two commitments can legitimately share a quote
+    -- "I'll send the notes and confirm the time" is one sentence and two
+    promises with two owners -- so de-duplicating on the quote would lose one of
+    them. The pair that matters, `what` plus `quote`, is compared instead.
+
+    Before rule 3, `_deadline_weekday` settles a "by Friday" in the quote by
+    arithmetic and overrides whatever date the model gave. That closes a hole
+    rule 3 could not: a deadline resolved to the wrong day *in the right
+    direction* passes the only test rule 3 performs. Asked six times for "I will
+    confirm by Friday" on Wednesday 2 December 2026, the model answered
+    2026-12-04 five times and 2026-12-02 -- the day of the message itself --
+    once, and a due date of "today" is indistinguishable from a real "I'll do it
+    today", so no guard here could have rejected it.
+
+    **What remains, measured rather than supposed.** The resolver covers `by`
+    and `before` and leaves `on` to the model, because in this material a
+    weekday under `on` is as often a session as a deadline; it leaves "next
+    Friday" alone because English does not settle it; and it cannot touch "the
+    end of the week", "tomorrow" or "in a fortnight", which are the model's to
+    read. For all of those, rule 3's one test is still the only one there is.
+
+    This is the same residue `_tidy_schedule` records above and leaves to the
+    coordinator, and the same answer applies: the quote is carried beside the
+    date for exactly this reason. A reader who doubts "due 2 December" can see
+    "by Friday" next to it and correct it without opening the recording.
+    """
+    haystack = _normalised(source_text)
+    kept: list[Commitment] = []
+    seen: set[tuple[str, str]] = set()
+
+    for item in getattr(result, "commitments", None) or []:
+        what = str(getattr(item, "what", "") or "").strip()[:_COMMITMENT_MAX_WHAT]
+        quote = str(getattr(item, "quote", "") or "").strip()[:_COMMITMENT_MAX_QUOTE]
+        if not what or not quote:
+            continue
+        if not haystack or _normalised(quote) not in haystack:
+            continue
+
+        key = (what.casefold(), _normalised(quote))
+        if key in seen:
+            continue
+        seen.add(key)
+
+        due = str(getattr(item, "due", "") or "").strip()
+        # A weekday the quote names as a deadline outranks the model's date,
+        # rather than being used only to fill a blank one. The measured error
+        # was a date that was present and wrong, so a resolver that deferred to
+        # whatever arrived would not have caught the case it exists for.
+        resolved = _deadline_weekday(quote, day) if day else None
+        if resolved is not None:
+            due = resolved.isoformat()
+        elif due:
+            asked = _as_day(due)
+            due = asked.isoformat() if (asked and day and asked >= day) else ""
+
+        kept.append(
+            Commitment(
+                what=what,
+                owner=getattr(item, "owner", "UNCLEAR") or "UNCLEAR",
+                owner_name=str(getattr(item, "owner_name", "") or "").strip()[
+                    :_IDENTITY_MAX_LEN
+                ],
+                due=due,
+                quote=quote,
+            )
+        )
+        if len(kept) >= _COMMITMENT_MAX_ITEMS:
+            break
+
+    result.commitments = kept
 
 
 def _direction_line(call: dict | None) -> str:
@@ -1011,6 +1446,8 @@ def _analyze_call_llm(call: dict) -> CallAnalysis:
         "leave the field blank or the list empty if it was not said. A coordinator "
         "checks these against the case record, so a blank is harmless and an invention "
         "sends a call to the wrong family."
+        + _COMMITMENT_PROMPT
+        + reply_facts.prompt_block()
     )
     # The day of the call, written out in full. Without it a model asked for a
     # date has no anchor to count from, and "this Sunday" comes back as a day in

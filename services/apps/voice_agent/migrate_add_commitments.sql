@@ -1,0 +1,23 @@
+-- What either side said they would do on a call, as a JSON list:
+--
+--   [{"what": "...", "owner": "US"|"THEM"|"UNCLEAR", "owner_name": "...",
+--     "due": "YYYY-MM-DD"|"", "quote": "..."}]
+--
+-- Its own column rather than another key inside `extracted`, and deliberately:
+-- `extracted` is written from `crm_sync.identity_of`, which is also the identity
+-- payload the CRM matches a case on. A commitment is not an identifier and must
+-- not arrive there as one.
+--
+-- Nullable with no default, so Postgres records it in the catalogue without
+-- rewriting the table, and a deployment still running the previous code is
+-- unaffected by it. NULL means "analysed before this column existed"; an empty
+-- list means "analysed, and nothing was promised", which is the ordinary answer
+-- for most calls. Nothing backfills the NULLs: a commitment can only be read
+-- out of the words, so filling them in means re-running analysis, which
+-- `reprocess_analysis` already does on request.
+--
+-- There is no Alembic in this repo. Apply this by hand before deploying the
+-- code that writes the column -- `create_all` does not add a column to a table
+-- that already exists, so a missing column fails at runtime, not at deploy.
+
+ALTER TABLE recordings ADD COLUMN IF NOT EXISTS commitments JSONB;

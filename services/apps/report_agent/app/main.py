@@ -12,6 +12,7 @@ log = logging.getLogger("report_agent")
 from platform_orchestration.models import Base as OrchestrationBase  # noqa: E402
 
 from . import api  # noqa: E402  (import after logging is configured)
+from .config import settings
 from .db import engine
 from .models import Base
 

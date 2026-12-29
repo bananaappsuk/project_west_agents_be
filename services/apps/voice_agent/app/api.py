@@ -28,7 +28,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # stays for POST /recordings/upload, which analyses an uploaded file and --
 # as it always has -- does not submit it to the CRM.
 from . import (
-    agent_client,
     archive,
     bt_client,
     case_review,
@@ -42,7 +41,14 @@ from . import (
 from .config import settings
 from .db import get_session
 from .deps import require, safeguarding_clearance
-from .models import AgentRun, InternalNote, Notification, Recording, normalize_direction
+from .models import (
+    UPLOADED_AGENT,
+    AgentRun,
+    InternalNote,
+    Notification,
+    Recording,
+    normalize_direction,
+)
 from .schemas import (
     InternalNoteIn,
     RelabelIn,
@@ -370,7 +376,8 @@ async def upload_recording(
     session: AsyncSession = Depends(get_session),
 ):
     """Hand the agent an audio file directly instead of waiting on the cron sync.
-    Reuses the same transcription + analysis steps the BT Cloud/S3 pipeline uses.
+    Reuses the transcription and the intake workflow the BT Cloud/S3 pipeline
+    uses, CRM submission included.
     `save_audio` opts into keeping the file for playback afterward — the default
     mirrors the rest of the product's discard-after-transcribe policy.
 
@@ -432,39 +439,35 @@ async def upload_recording(
                 raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"could not save audio: {exc}") from exc
             source_type, ext_id = "s3", key
 
-    caller = file.filename or "Uploaded recording"
-    try:
-        res = await agent_client.analyze_call({
-            "caller": caller, "phone": "", "agent": "Uploaded", "duration": "", "transcript": transcript,
-            # Which way the call went, when the person uploading said; empty
-            # when they did not, which the model is told is not known.
-            "direction": call_direction or "",
-        })
-        a = res.get("analysis") or {}
-        analysis_status = "done"
-    except Exception as exc:
-        log.warning("upload analysis FAILED: %s", exc)
-        a, analysis_status = {}, "failed"
-
     row = Recording(
         ext_id=ext_id, source_type=source_type,
         label=(label or "").strip() or None,
-        caller=caller, phone="", agent="Uploaded",
+        caller=file.filename or "Uploaded recording", phone="", agent=UPLOADED_AGENT,
         direction=call_direction,
         call_date=date.today().isoformat(), duration="",
         transcript=transcript or "(no transcript available)",
         audio_key=audio_key,
         transcript_segments=segments,
-        summary=a.get("summary", ""), category=a.get("category") or "unclassified",
-        flags=list(a.get("flags") or []),
-        route=a.get("route") or "exception",
-        priority=a.get("priority", "Medium"), risk=a.get("risk", "Low"), sentiment=a.get("sentiment", "Neutral"),
-        needs_reply=bool(a.get("needs_reply", False)), ai_reply=a.get("suggested_reply", "") or "",
-        reply_status="pending" if a.get("needs_reply") else "none",
-        analysis_status=analysis_status, status="new",
+        category="unclassified", route="exception",
+        # With nothing to read there is nothing to analyse or tell the CRM.
+        analysis_status="pending" if transcript else "failed", status="new",
     )
     session.add(row)
     await session.commit()
+
+    # The same workflow a synced call goes through, so an uploaded one is
+    # analysed and filed with the CRM in exactly the same way. A safeguarding
+    # concern on an uploaded call used to stop here, unseen by the office.
+    if transcript and pipeline.try_claim_analyzing(row.id):
+        try:
+            filed = await pipeline.process_recording(row.id)
+        finally:
+            pipeline.release_analyzing(row.id)
+        await session.refresh(row)
+        if not filed:
+            row.analysis_status = "failed"
+            await session.commit()
+            await session.refresh(row)
     return serialize_recording(row)
 
 

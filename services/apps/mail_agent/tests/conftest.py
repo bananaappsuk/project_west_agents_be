@@ -90,6 +90,23 @@ class FakeSession:
             return _Scalars([e.id for e in rows if getattr(e, "restricted", False)])
         return _Scalars([])
 
+    async def execute(self, stmt):
+        """The one `execute` the analysis pipeline issues inside a batch: which
+        proposal kinds have already been raised for each of these emails.
+
+        Answered from the store's own rows rather than by reading the
+        statement, exactly as `scalars` above is and for the same reason, and
+        returned wrapped in an object with `.all()` -- the part of SQLAlchemy's
+        `Result` the caller uses. The pair it yields is fixed here rather than
+        read off the statement's columns, because reading those would be the
+        start of interpreting the query, which this fake exists not to do.
+        """
+        entity = _entity_of(stmt)
+        rows = [r for (t, _pk), r in self._store.rows.items() if t == entity]
+        if entity == "Email":
+            return _Scalars([(e.id, getattr(e, "proposals_raised", None)) for e in rows])
+        return _Scalars([])
+
     def add(self, obj) -> None:
         self._store.added.append(obj)
 
@@ -245,10 +262,17 @@ def patched_pipeline(monkeypatch, store, patched_sessions):
             "auto_sendable": True,
         }
 
-    async def fake_crm(_payload, _analysis, _attachments):
+    async def fake_crm(
+        _payload, _analysis, _attachments, *, already_raised=None, on_raised=None
+    ):
         # Four values since `after_email_analysis` also returns the CRM's case
         # suggestions; [] is "the CRM offered none", which is what a stub should
         # say rather than inventing a match.
+        #
+        # The duplicate guard is accepted and ignored. This stub raises no
+        # proposals, so it has nothing to report as raised, and calling
+        # `on_raised` would have the pipeline record a proposal that was never
+        # sent -- the one direction that guard must not fail in.
         return "none", None, None, []
 
     monkeypatch.setattr(pipeline.agent_client, "analyze_email", fake_analyze)

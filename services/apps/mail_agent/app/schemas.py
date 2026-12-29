@@ -94,6 +94,47 @@ _CRM_CASE_KEYS = (
 _CRM_CASE_STATUSES = ("suggested", "confirmed")
 
 
+#: What is kept from one commitment when it is served to the UI, and the order
+#: it is served in. Mirrors `voice_agent.schemas._COMMITMENT_KEYS`: the two
+#: agents feed one review queue, and a promise made on a call and one made in an
+#: email must reach a screen in the same shape.
+_COMMITMENT_KEYS = ("what", "owner", "owner_name", "due", "quote")
+
+
+def _commitments(e: Email) -> list[dict]:
+    """The commitments on this email, in a fixed key order.
+
+    `[]` for an email analysed before the column existed, for one that promised
+    nothing, and for a row whose column holds something unexpected -- all three
+    mean the same to a reader: there is nothing to show. Never raises; a
+    malformed value costs the panel, not the page.
+
+    `quote` is served with every entry, and is not optional in the payload. A
+    promise shown without the words it rests on cannot be told from one the
+    model inferred, and a coordinator deciding whether to chase somebody needs
+    that distinction.
+    """
+    # `e.commitments`, not `getattr(...)`, for the reason spelled out on
+    # `_crm_case` below: dynamic attribute lookup is forbidden anywhere in
+    # `app/` (NO_DYNAMIC_LOOKUP in tests/test_no_ungated_send.py). The column is
+    # declared on the model, so the attribute always exists; a row written
+    # before the migration ran holds None, which the check below covers.
+    raw = e.commitments
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        what = str(item.get("what") or "").strip()
+        if not what:
+            continue
+        out.append({
+            key: str(item.get(key) or "").strip() for key in _COMMITMENT_KEYS
+        })
+    return out
+
+
 def _crm_case(e: Email) -> dict:
     """What the CRM says about this email's case, safe to show.
 
@@ -156,6 +197,10 @@ def serialize_email(e: Email) -> dict:
         # when there is nothing to show, so the UI renders the panel only when
         # the key is there.
         **({"crmCase": crm_case} if (crm_case := _crm_case(e)) else {}),
+        # What either side said they would do, each with the words it came from.
+        # Absent (not []) when nothing was promised or the email predates the
+        # column, so the UI shows the panel only when there is something in it.
+        **({"commitments": cmts} if (cmts := _commitments(e)) else {}),
         # Why this email's case needs a coordinator, or null when it does
         # not: "unverified_match" for a suggestion too weak or too close to act
         # on unchecked, "unmatched" for a email that plainly concerns an

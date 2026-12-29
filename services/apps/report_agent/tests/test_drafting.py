@@ -18,9 +18,12 @@ them that way.
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
 import inspect
 import io
 
+import pytest
 from app import drafting
 from app.models import METHOD_MODEL, METHOD_STRUCTURAL
 
@@ -265,6 +268,10 @@ class TestTheGapsDoNotDependOnAModel:
 
         monkeypatch.setattr(settings, "drafting_model_api_key", "test-key")
 
+        async def _down(observations, facts):
+            raise RuntimeError("unreachable")
+
+        monkeypatch.setattr(drafting, "_model_prose", _down)
         result = await drafting.draft(
             _observations(), _facts(), session_reference="S-0001"
         )
@@ -344,16 +351,61 @@ class TestTheGapsDoNotDependOnAModel:
 # ---------------------------------------------------------------------------
 class TestTheModelPathIsConstrainedInWriting:
     def test_its_constraints_are_recorded_rather_than_assumed(self) -> None:
-        """Not implemented yet, and raising is correct: `draft()` catches it,
-        drafts structurally and flags that it did. What it must do when wired
-        up is written down, because those are constraints and not
-        implementation detail."""
         source = inspect.getsource(drafting._model_prose)
-        assert "NotImplementedError" in source
         assert "add no fact that is not in the observations" in source
         assert "safeguarding" in source.lower()
 
+    async def test_only_notes_are_sent_and_never_a_concern(self, monkeypatch) -> None:
+        sent = _fake_model(monkeypatch, {"observations": "He arrived."})
+        prose = await drafting._model_prose(
+            _observations(concerns_raised="The child said Dad hurt him."), _facts()
+        )
+        assert prose == {"observations": "He arrived."}
+        body = sent["messages"][0]["content"]
+        assert "hurt him" not in body and "concerns_raised" not in body
+        assert sent["fallbacks"] == "default"
 
+    async def test_an_incomplete_answer_is_refused(self, monkeypatch) -> None:
+        _fake_model(monkeypatch, {"observations": "Half"}, stop_reason="max_tokens")
+        with pytest.raises(RuntimeError):
+            await drafting._model_prose(_observations(), _facts())
+
+    async def test_an_invented_figure_is_dropped_and_said(self, monkeypatch) -> None:
+        from app.config import settings
+
+        monkeypatch.setattr(settings, "drafting_model_api_key", "test-key")
+        _fake_model(monkeypatch, {"observations": "He arrived at 14:05."})
+        result = await drafting.draft(
+            _observations(), _facts(), session_reference="S-0001"
+        )
+        assert "14:05" not in _docx_text(result.data)
+        assert any("added a figure" in gap.detail for gap in result.gaps)
+
+
+def _fake_model(monkeypatch, answer: dict, stop_reason: str = "end_turn") -> dict:
+    """Stand in for the SDK client, and record what would have been sent."""
+    sent: dict = {}
+
+    class _Messages:
+        async def create(self, **request):
+            sent.update(request)
+            block = SimpleNamespace(type="text", text=json.dumps(answer))
+            return SimpleNamespace(stop_reason=stop_reason, content=[block])
+
+    class _Client:
+        beta = SimpleNamespace(messages=_Messages())
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(drafting, "_client", _Client)
+    return sent
+
+
+# ---------------------------------------------------------------------------
 class TestItChecksTheTextAgainstTheAuthorisedRecord:
     """The other half of the ninth problem, and the half that was missing.
 

@@ -14,9 +14,10 @@ did, and why).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 
-from . import crm_client
+from . import case_review, commitments, crm_client, proposal_log
 from .config import settings
 
 log = logging.getLogger("voice_agent.crm_sync")
@@ -323,6 +324,40 @@ def crm_direction(direction: str | None) -> str | None:
     return word if word in ("INBOUND", "OUTBOUND") else None
 
 
+#: The CRM's controlled safeguarding vocabulary, as in the Mail Agent. A value
+#: outside it is refused at approval, so anything unrecognised is dropped.
+_SAFEGUARDING_FLAGS = {
+    "domestic_abuse", "child_abuse_neglect", "substance_misuse", "mental_health",
+    "abduction_risk", "violence_or_aggression", "relevant_convictions",
+}
+
+
+def _safeguarding_flags(values: list[str] | None) -> list[str]:
+    out: set[str] = set()
+    for v in values or []:
+        norm = (v or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if norm in _SAFEGUARDING_FLAGS:
+            out.add(norm)
+    return sorted(out)
+
+
+def _safeguarding_fields(analysis: dict) -> dict:
+    """What tells the CRM a contact may concern somebody's safety.
+
+    Sent on messages and change requests as well as referrals, so the CRM can
+    alert the office on arrival instead of when somebody reaches the item.
+    Empty when there is no concern, which leaves those payloads as they were.
+    """
+    flags = _safeguarding_flags(analysis.get("safeguarding_flags"))
+    if not (
+        flags
+        or analysis.get("safeguarding_indicator")
+        or "safeguarding_indicator" in (analysis.get("flags") or [])
+    ):
+        return {}
+    return {"safeguarding_concern": True, "safeguarding_flags": flags}
+
+
 def _source_payload(agent: str, recording_key: str) -> dict:
     """The sender's own context for a submission, which a reviewer never edits.
 
@@ -385,6 +420,291 @@ async def _log_activity(*, occurred_at: str, summary: str, outcome: str,
         return None
 
 
+#: What an agent may put to a coordinator, in the CRM's own spelling.
+#:
+#: The CRM's `MACHINE_PROPOSAL_KINDS` permits three kinds from a machine
+#: client, and this is the one that fits a promise made on a call. It was
+#: declared there before anything produced one: the enum member existed, the
+#: queue lane existed, and no agent had ever raised one.
+FOLLOW_UP_KIND = "CALL_FOLLOW_UP"
+
+#: The CRM caps a proposal summary at 255 characters and refuses a longer one
+#: with a 422. `commitments` already bounds `what` to 200, so this is a second
+#: belt rather than the only one -- but trimming here means a long promise
+#: reaches a coordinator as a readable row instead of not reaching them.
+_SUMMARY_MAX = 255
+
+#: Said when no date could be resolved from the words.
+#:
+#: This is the measured weakness of commitment extraction showing itself
+#: honestly rather than being papered over. A date the model could not read is
+#: left blank by `_tidy_commitments` on purpose -- blank is recoverable, wrong
+#: is not -- and the person who can actually supply it is the coordinator
+#: reading this proposal. They can only do that if they are told.
+_NO_DUE_DATE = (
+    "No due date could be read from what was said, so this one has none. "
+    "Set a date when accepting if the promise had a deadline."
+)
+
+
+def follow_up_proposals(analysis: dict, *, activity_ref: str | None) -> list[dict]:
+    """One proposal per promise *we* made on this call, ready to POST.
+
+    Pure, and separate from the sending for the usual reason: what we ask a
+    coordinator to decide is worth testing without a CRM in the room.
+
+    **Only commitments owned by US.** `open_commitments` filters to those, and
+    the filter is the whole point rather than a tidy-up. A parent saying they
+    will send a letter is worth recording and worth a coordinator seeing, but
+    it is not work this centre can assign to anybody, and a task queue that
+    fills with other people's promises stops being a list of what we owe.
+
+    **One proposal per commitment, never one carrying several.** A proposal is
+    a decision and a task is a unit of work, and keeping them one-to-one is
+    what lets a coordinator accept the two follow-ups that are real and reject
+    the one the model misread. Batched, that choice does not exist.
+
+    **No `case_ref`, ever, even when the analysis produced one.** The agent
+    cannot search the CRM, so any reference it holds came out of what someone
+    said, and `/intake/proposal` answers an unknown or restricted reference
+    with a 404 that would lose the whole proposal. `activity_ref` is the CRM's
+    own identifier for this contact, issued by the CRM seconds earlier, so it
+    cannot fail to resolve -- and the CRM is in a better position to say which
+    case the activity belongs to than we are. Proposing a case we guessed is
+    exactly what this mechanism exists to stop.
+
+    **No confidence score.** We have no calibrated number for "did they really
+    promise this", and the CRM is explicit that a proposal without one is a
+    proposal from something that should not invent one. What we do know --
+    that a due date failed to resolve -- goes in `uncertainty_note`, where a
+    coordinator will read it, rather than being compressed into a percentage.
+
+    Returns `[]` when there is nothing to propose, which is the ordinary
+    answer for most calls, and when `activity_ref` is missing: a proposal with
+    nothing to anchor it to is a queue row nobody can trace back.
+    """
+    if not activity_ref:
+        return []
+
+    out: list[dict] = []
+    for c in commitments.open_commitments(commitments.commitments_of(analysis)):
+        what = (c.get("what") or "").strip()
+        quote = (c.get("quote") or "").strip()
+        if not what or not quote:
+            continue
+
+        who = (c.get("owner_name") or "").strip()
+        detail = f'Said on the call: "{quote}"'
+        if who:
+            detail = f"{detail}\n\nAttributed to {who}."
+
+        out.append({
+            "kind": FOLLOW_UP_KIND,
+            # One line a coordinator can act on without opening anything,
+            # which is what the CRM's own comment asks this field for.
+            "summary": (what[0].upper() + what[1:])[:_SUMMARY_MAX],
+            "detail": detail,
+            # The substance the CRM needs to build the task from, under one
+            # key so the shape it reads is stated rather than guessed at.
+            "options": {"commitment": {
+                "what": what,
+                "owner": c.get("owner") or "",
+                "owner_name": who,
+                "due": c.get("due") or "",
+                "quote": quote,
+            }},
+            "uncertainty_note": None if c.get("due") else _NO_DUE_DATE,
+            "activity_ref": activity_ref,
+        })
+    return out
+
+
+async def _propose_follow_ups(payloads: list[dict], *, ext_id: str) -> int:
+    """POST each proposal — best-effort, never raises. Returns how many landed.
+
+    Modelled on `_log_activity` rather than on the submission path, and for
+    the same reason: this runs after the contact has already been filed, so a
+    CRM that is down or a proposal the CRM refuses must not turn a call that
+    was recorded successfully into a failed one. The promise is still stored
+    on our side and still visible on our own screen; what is lost is the queue
+    row, and that is recoverable by re-analysing.
+
+    Each is sent on its own. One refusal costs one proposal, not the rest.
+    """
+    sent = 0
+    for payload in payloads:
+        try:
+            await crm_client.submit_proposal(payload)
+            sent += 1
+        except Exception as exc:
+            log.warning(
+                "follow-up proposal FAILED: recording ext_id=%s summary=%r: %s",
+                ext_id, payload.get("summary"), exc,
+            )
+    return sent
+
+
+CASE_MATCH_KIND = "CASE_MATCH"
+
+#: Why a coordinator is being asked, in the two shapes the question comes in.
+#: `case_review.case_review_reason` draws the distinction and this restates it
+#: for a reader of the queue, who sees the note and not the reason code.
+_UNVERIFIED_NOTE = (
+    "The CRM found a candidate but could not settle it: either the match is "
+    "below the band it treats as decided, or a runner-up scored close enough "
+    "that picking the top one would be a guess. The candidates are in this "
+    "proposal; the call is logged against none of them until somebody chooses."
+)
+_UNMATCHED_NOTE = (
+    "The CRM found no candidate at all, and what was said points at a case "
+    "that already exists. So either the case is there and nothing in the call "
+    "matched it -- a name spelled differently, a number we do not hold -- or "
+    "it is not there and this needs a referral rather than a link."
+)
+
+
+def _confidence_fraction(value) -> float | None:
+    """A suggestion's confidence as the 0..1 the CRM's proposal schema wants.
+
+    Mirrors the reading convention in `case_review._points`, including its
+    rule that a value in (0, 1] is already a fraction rather than a
+    one-percent score: the CRM documents percentages, but a client sending
+    0.87 means 87%, and both agent UIs read it that way. Held in step by
+    `test_case_match_proposals`, which runs the same table of values through
+    both and asserts they agree.
+
+    None for anything unreadable, so an absent or nonsense score travels as no
+    confidence rather than as a made-up one -- which the CRM renders as "Needs
+    a decision", the honest answer.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    points = float(value)
+    if points != points or points in (float("inf"), float("-inf")):
+        return None
+    if 0 < points <= 1:
+        return points
+    if points < 0 or points > 100:
+        return None
+    return points / 100
+
+
+def case_match_proposal(
+    suggestions: list[dict],
+    *,
+    intent: str,
+    crm_status: str,
+    activity_ref: str | None,
+) -> dict | None:
+    """One proposal asking which case this call belongs to, or None.
+
+    One proposal, not one per candidate -- the opposite of
+    `follow_up_proposals`, and for a reason worth stating. Several promises in
+    one call are several independent things to chase, each of which a
+    coordinator may accept or reject on its own. Several candidate cases are
+    one question with several possible answers, and splitting it would ask the
+    same question four times and invite four contradictory answers.
+
+    No `case_ref`, ever. The CRM's own schema says so for this kind -- "for a
+    CASE_MATCH the candidates belong in `options`; this is for a match already
+    established" -- and the reason is that naming one would file the question
+    on the case it is asking about. `activity_ref` is what the proposal is
+    asking to link, which is what the CRM documents it as.
+
+    Confidence *is* sent here, unlike a follow-up. A follow-up carries none
+    because we have no calibrated number for it; a case match carries the
+    CRM's own score for its own candidate, which is the one number on this
+    path that was not invented. For an unmatched call there is no candidate
+    and so no score, and the absence is the point.
+    """
+    if not activity_ref:
+        return None
+    raw = suggested_case(suggestions)
+    reason = case_review.case_review_reason(raw, intent, crm_status)
+    if reason is None:
+        return None
+
+    candidates = list(suggestions or [])
+    if reason == case_review.REVIEW_UNVERIFIED and candidates:
+        best = candidates[0]
+        who = str(best.get("family_name") or "").strip()
+        ref = str(best.get("case_ref") or "").strip()
+        closest = f"{who} ({ref})" if who and ref else (ref or who or "a candidate")
+        summary = f"Which case is this call about? Closest is {closest}"
+        confidence = _confidence_fraction(best.get("confidence"))
+        note = _UNVERIFIED_NOTE
+    else:
+        summary = "Which case is this call about? The CRM matched nothing"
+        confidence = None
+        note = _UNMATCHED_NOTE
+
+    lines = []
+    for index, candidate in enumerate(candidates, start=1):
+        ref = str(candidate.get("case_ref") or "").strip()
+        who = str(candidate.get("family_name") or "").strip()
+        band = str(candidate.get("band") or "").strip()
+        points = candidate.get("confidence")
+        described = " ".join(
+            part for part in (who, f"({ref})" if ref else "", f"-- {band}" if band else "")
+            if part
+        )
+        if points is not None:
+            described = f"{described} at {points}"
+        lines.append(f"{index}. {described}".rstrip())
+
+    detail = note if not lines else note + "\n\nCandidates the CRM offered:\n" + "\n".join(lines)
+
+    return {
+        "kind": CASE_MATCH_KIND,
+        "summary": summary[:_SUMMARY_MAX],
+        "detail": detail,
+        "options": {"reason": reason, "candidates": candidates},
+        "confidence": confidence,
+        "uncertainty_note": note,
+        "activity_ref": activity_ref,
+    }
+
+
+async def _propose_case_match(payload: dict | None, *, ext_id: str) -> bool:
+    """Raise the case-match proposal, if there is one. True if it reached the CRM.
+
+    Swallows its failure for the same reason `_propose_follow_ups` does: the
+    call has already been analysed, submitted and logged by the time this
+    runs, and losing that to a proposal that changes nothing in the CRM would
+    cost more than the proposal is worth. The return value is what decides
+    whether the row records the kind as raised, so a refused proposal is tried
+    again on the next analysis rather than being marked done.
+    """
+    if payload is None:
+        return False
+    try:
+        await crm_client.submit_proposal(payload)
+        return True
+    except Exception as exc:
+        log.warning(
+            "case-match proposal FAILED: recording ext_id=%s summary=%r: %s",
+            ext_id, payload.get("summary"), exc,
+        )
+        return False
+
+
+def _note_raised(on_raised: Callable[[str], None] | None, kind: str) -> None:
+    """Tell the caller a kind was raised, without letting that fail the call.
+
+    The caller persists this so the next analysis does not raise the same kind
+    again. A callback that throws would cost the submission this runs after,
+    which is the trade `_propose_follow_ups` already makes and settles the
+    same way: the worst outcome here is one duplicate proposal on a re-run,
+    and that is cheaper than losing an analysed call.
+    """
+    if on_raised is None:
+        return
+    try:
+        on_raised(kind)
+    except Exception as exc:
+        log.warning('could not record proposal kind %s as raised: %s', kind, exc)
+
+
 async def after_call_analysis(
     recording_payload: dict,
     analysis: dict,
@@ -392,6 +712,8 @@ async def after_call_analysis(
     recording_key: str = "",
     call_started_at: datetime | None = None,
     direction: str | None = None,
+    already_raised: dict | None = None,
+    on_raised: Callable[[str], None] | None = None,
 ) -> tuple[str, str | None, str | None, list[dict]]:
     """Returns (crm_status, crm_reference, activity_ref, match_suggestions).
 
@@ -498,6 +820,7 @@ async def after_call_analysis(
                 "referrer_type": _enum_or_none(analysis.get("referrer_type") or "SELF", _REFERRER_TYPES) or "SELF",
                 "service_requested": _enum_or_none(analysis.get("service_requested") or "", _SERVICE_TYPES),
                 "help_needed": analysis.get("help_needed") or summary or "Referral request",
+                "safeguarding_flags": _safeguarding_flags(analysis.get("safeguarding_flags")),
                 # children is a plain (non-nullable) list on the CRM's schema — an empty
                 # list is the correct "none" value, never a JSON null. Ages the
                 # caller never gave are filled in rather than sent blank; see
@@ -548,6 +871,7 @@ async def after_call_analysis(
                 "external_ref": ext_id,
                 "source_payload": _source_payload(agent, recording_key),
                 **identity_of(analysis),
+                **_safeguarding_fields(analysis),
             }
             if analysis.get("preferred_start_at"):
                 payload["preferred_start_at"] = analysis["preferred_start_at"]
@@ -603,6 +927,7 @@ async def after_call_analysis(
                 "external_ref": ext_id,
                 "source_payload": _source_payload(agent, recording_key),
                 **identity_of(analysis),
+                **_safeguarding_fields(analysis),
             }
             res = await crm_client.submit_communication(payload)
             suggestions = _suggestions_of(res)
@@ -626,4 +951,34 @@ async def after_call_analysis(
         source_payload=_source_payload(agent, recording_key),
         call_direction=call_direction,
     )
+
+    # Last, and deliberately after the activity log rather than beside the
+    # submission. A proposal is anchored to `activity_ref`, so it cannot be
+    # raised before there is one; and because it changes nothing in the CRM,
+    # failing to raise it must not change what this call reports about the
+    # submission that did happen. `crm_status` is already settled above and
+    # nothing below touches it.
+    if not proposal_log.already_raised(already_raised, FOLLOW_UP_KIND):
+        if await _propose_follow_ups(
+            follow_up_proposals(analysis, activity_ref=activity_ref), ext_id=ext_id
+        ):
+            _note_raised(on_raised, FOLLOW_UP_KIND)
+
+    # Which case this belongs to, where the CRM could not settle it. Raised
+    # beside the follow-ups and guarded the same way, but it is the one that
+    # most needed the guard: a promise is proposed once because the call is
+    # analysed once, while an unresolved match stays unresolved, so every
+    # re-run of the backlog would ask the same unanswered question again.
+    if not proposal_log.already_raised(already_raised, CASE_MATCH_KIND):
+        if await _propose_case_match(
+            case_match_proposal(
+                suggestions,
+                intent=intent,
+                crm_status=crm_status,
+                activity_ref=activity_ref,
+            ),
+            ext_id=ext_id,
+        ):
+            _note_raised(on_raised, CASE_MATCH_KIND)
+
     return crm_status, crm_reference, activity_ref, suggestions

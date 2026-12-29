@@ -420,6 +420,11 @@ async def _process_via_workflow(rec_id: str) -> bool:
         return False
 
 
+async def process_recording(rec_id: str) -> bool:
+    """Analyse and file one recording that is already stored, for the upload route."""
+    return await _process_via_workflow(rec_id)
+
+
 async def _run(count: int, sweep: bool, run_id: str) -> list[str]:
     # 1) the recording source, from deployment configuration. No database read and
     #    no decryption: see source_config.py for why this moved out of the
