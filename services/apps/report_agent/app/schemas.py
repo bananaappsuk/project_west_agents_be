@@ -230,6 +230,9 @@ class QualityCheckSession(BaseModel):
     """
 
     reference: str = Field(default="", max_length=40)
+    #: Sent for the coordinator's check only.
+    family_name: str = Field(default="", max_length=200)
+    requester: str = Field(default="", max_length=400)
     service_type: str = Field(default="", max_length=80)
     booked_start: str = Field(default="", max_length=40)
     booked_end: str = Field(default="", max_length=40)
@@ -244,6 +247,9 @@ class QualityCheckRequest(BaseModel):
     """A report to check, with what it must agree with."""
 
     report: QualityCheckReport
+    #: Who asked: the supervisor before submitting, or the coordinator before
+    #: deciding, whose check has a few more questions.
+    stage: Literal["supervisor", "coordinator"] = "supervisor"
     #: The CRM's report type. `NON_ATTENDANCE` has fewer boxes.
     report_type: str | None = Field(default=None, max_length=40)
     safeguarding_concern: bool = False

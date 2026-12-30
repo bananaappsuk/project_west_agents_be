@@ -1,4 +1,4 @@
-"""Report QA -- the supervisor's AI quality check of a Family Time report.
+"""Report QA -- the AI quality check of a Family Time report, at either stage.
 
 The supervisor has written their report, or filled it from their notes, and
 asks for a check before they submit it. This reads the report against their
@@ -11,8 +11,14 @@ What it deliberately does not do:
   * change the report. It names problems; the supervisor decides what to
     correct and saves it through the ordinary form. The CRM, not this service,
     owns the record (architecture row 13).
-  * approve anything, or stand in for the coordinator. This is the
-    supervisor's stage only. "An automated check cannot authorise release."
+  * approve anything, or stand in for the coordinator. "An automated check
+    cannot authorise release."
+
+The coordinator asks for the same check again once the report is submitted
+(`"stage": "coordinator"`): the client's Stage 2, "AI independently checks
+quality, case context, template, privacy and release readiness". It is asked
+afresh, against the same rules plus `COORDINATOR_CHECKS`, and is told nothing
+of what the supervisor's check found.
 
 The rules are Project West's own: the AI Agent Master Prompt Specification
 v1.0 (22.12.26), prompts 1-32 for what a report must be and prompts 36-37 for
@@ -299,7 +305,95 @@ QA_CHECKS: tuple[QaCheckSpec, ...] = (
 )
 
 QA_CHECK_IDS: tuple[str, ...] = tuple(spec.id for spec in QA_CHECKS)
-_SPEC_BY_ID: dict[str, QaCheckSpec] = {spec.id: spec for spec in QA_CHECKS}
+
+#: What the coordinator's stage checks as well (architecture, Stage 2; prompts
+#: 4, 5, 33 and 36).
+COORDINATOR_CHECKS: tuple[QaCheckSpec, ...] = (
+    QaCheckSpec(
+        id="case_details",
+        label="Case and session details",
+        rule=(
+            "The family, children, date, booked times, service and supervisor "
+            "given in the report agree with the session record, and nothing in it "
+            "belongs to another family or another session. A report typed in the "
+            "CRM has these details printed at its top from the session record, so "
+            "their absence from the boxes is not an issue; anything in the boxes "
+            "that contradicts the record is. An uploaded report gives them "
+            "itself, so one that is missing or different is an issue (prompts 4 "
+            "and 36)."
+        ),
+    ),
+    QaCheckSpec(
+        id="requester",
+        label="Requester",
+        rule=(
+            "Where the report says who requested the service or who it is for, "
+            "that agrees with the requester on the case record, and the report has "
+            "no separate Social Worker field. If the report does not say, or the "
+            "case record gives no requester, this is not_applicable: say which "
+            "(prompt 5)."
+        ),
+    ),
+    QaCheckSpec(
+        id="template_headings",
+        label="Approved template headings",
+        rule=(
+            "Every heading of the approved template is in the report with "
+            "something under it. The headings are: "
+            + "; ".join(
+                FIELD_HEADINGS[field]
+                for field in (
+                    "timekeeping",
+                    "handover",
+                    "visual_check",
+                    "observation_of_initial_interaction",
+                    "observations",
+                    "stimulation",
+                    "emotional_warmth",
+                    "ensuring_safety",
+                    "guidance_and_boundaries",
+                    "basic_care",
+                    "food_provision",
+                    "departure_summary",
+                    "parents_presentation_and_attitude",
+                    "challenges_resolution",
+                    "summary_any_changes_needed_or_recommended_observation",
+                )
+            )
+            + ". Name each one that is missing or empty. Small differences in the "
+            "wording of a heading are not an issue (prompt 33)."
+        ),
+    ),
+    QaCheckSpec(
+        id="ready_to_release",
+        label="Ready to release",
+        rule=(
+            "The text could go to the family, professionals and the court as it "
+            "stands: no unfinished sentences, placeholders, 'to be confirmed' or "
+            "draft wording, and no addresses, telephone numbers, email addresses "
+            "or other private details that the account of the session does not "
+            "need. Do not repeat an issue already given under another check "
+            "(prompts 33, 36 and 38)."
+        ),
+    ),
+)
+
+STAGE_COORDINATOR = "coordinator"
+
+_SPEC_BY_ID: dict[str, QaCheckSpec] = {
+    spec.id: spec for spec in QA_CHECKS + COORDINATOR_CHECKS
+}
+
+#: The boxes printed under the approved template's headings.
+_PRINTED_TEMPLATE_FIELDS: tuple[str, ...] = (
+    "observations",
+    "departure_summary",
+) + REPORT_TEMPLATE_FIELDS
+
+
+def _checks_for(coordinator: bool) -> tuple[QaCheckSpec, ...]:
+    return QA_CHECKS + COORDINATOR_CHECKS if coordinator else QA_CHECKS
+
 
 #: Checks that ask about parts of a session that happened. A non-attendance
 #: report does not have those parts, so they are not applicable there.
@@ -323,6 +417,9 @@ _SUMMARY_MAX_LEN = 1_500
 
 _NOT_APPLICABLE_ON_NON_ATTENDANCE = (
     "Not part of a non-attendance report: the session did not take place."
+)
+_NO_NON_ATTENDANCE_TEMPLATE = (
+    "The approved template does not cover a non-attendance report."
 )
 _NOT_APPLICABLE_ON_SESSION = "This is a session report, not a non-attendance report."
 _NOT_APPLICABLE_WITHOUT_NOTES = (
@@ -445,9 +542,10 @@ def check_report_quality(payload: dict) -> ReportQaResult:
     original_notes = _text(payload.get("original_notes"))
     session = payload.get("session") if isinstance(payload.get("session"), dict) else {}
     safeguarding_concern = payload.get("safeguarding_concern") is True
+    coordinator = payload.get("stage") == STAGE_COORDINATOR
 
     answer = _qa_llm(
-        _system_prompt(),
+        _system_prompt(coordinator),
         _report_prompt(
             boxes,
             non_attendance=non_attendance,
@@ -462,6 +560,8 @@ def check_report_quality(payload: dict) -> ReportQaResult:
         non_attendance=non_attendance,
         has_notes=bool(original_notes),
         uploaded=bool(submitted_report),
+        coordinator=coordinator,
+        boxes=boxes,
     )
 
 
@@ -471,6 +571,8 @@ def _settle(
     non_attendance: bool,
     has_notes: bool,
     uploaded: bool = False,
+    coordinator: bool = False,
+    boxes: dict[str, str] | None = None,
 ) -> ReportQaResult:
     """The model's answer held to the checklist.
 
@@ -488,7 +590,11 @@ def _settle(
             given[finding.check] = finding
 
     checks: list[QaCheckResult] = []
-    for spec in QA_CHECKS:
+    for spec in _checks_for(coordinator):
+        if spec.id == "template_headings" and (non_attendance or not uploaded):
+            # Which boxes are empty is a fact, so it is read, not asked.
+            checks.append(_template_result(spec, boxes or {}, non_attendance))
+            continue
         forced = _forced_not_applicable(
             spec.id, non_attendance=non_attendance, has_notes=has_notes
         )
@@ -548,6 +654,29 @@ def _settle(
     )
 
 
+def _template_result(
+    spec: QaCheckSpec, boxes: dict[str, str], non_attendance: bool
+) -> QaCheckResult:
+    if non_attendance:
+        result, reason = RESULT_NOT_APPLICABLE, _NO_NON_ATTENDANCE_TEMPLATE
+    else:
+        empty = [
+            FIELD_HEADINGS[field]
+            for field in FIELD_HEADINGS
+            if field in _PRINTED_TEMPLATE_FIELDS and not boxes.get(field)
+        ]
+        if empty:
+            result = RESULT_ISSUE
+            reason = (
+                'These headings are empty and would be printed as "Not recorded.": '
+                + "; ".join(empty)
+                + "."
+            )
+        else:
+            result, reason = RESULT_PASS, "Every heading has something under it."
+    return QaCheckResult(check=spec.id, label=spec.label, result=result, reason=reason)
+
+
 def _forced_not_applicable(
     check_id: str, *, non_attendance: bool, has_notes: bool
 ) -> str:
@@ -575,17 +704,45 @@ def _heading(field: str, non_attendance: bool) -> str:
 # ── the prompt ───────────────────────────────────────────────────────────────
 
 
-def _system_prompt() -> str:
-    checklist = "\n".join(f"- {spec.id}: {spec.rule}" for spec in QA_CHECKS)
+#: What differs between the two stages: who asked, what the findings are for,
+#: and what the summary is about. The rules in between are the same.
+_SUPERVISOR_STAGE = (
+    "A Family Time supervisor has written their "
+    "report of a session and asked you to check it before they submit it to "
+    "the coordinator.",
+    "You give the "
+    "supervisor findings so they can correct the report themselves.",
+    "for the supervisor: "
+    "whether the report looks ready to submit and what most needs attention.",
+)
+_COORDINATOR_STAGE = (
+    "A Family Time supervisor has submitted their report of a session, and the "
+    "coordinator has asked you for an independent check of it before they decide "
+    "whether to approve it or return it.",
+    "You give the coordinator findings, and they decide. Check everything afresh: "
+    "do not assume that the supervisor had the report checked, or that anything "
+    "in it has already been confirmed.",
+    "for the coordinator: "
+    "what most needs attention before they decide. Never say that the report is "
+    "approved, should be approved or can be released: that is their decision.",
+)
+
+
+def _system_prompt(coordinator: bool = False) -> str:
+    checklist = "\n".join(
+        f"- {spec.id}: {spec.rule}" for spec in _checks_for(coordinator)
+    )
+    asked, findings_for, summary_for = (
+        _COORDINATOR_STAGE if coordinator else _SUPERVISOR_STAGE
+    )
     return (
         "You are the Project West Report Quality Assurance assistant. Project West "
-        "is a UK child contact centre. A Family Time supervisor has written their "
-        "report of a session and asked you to check it before they submit it to "
-        "the coordinator. The report may be read by families, social workers, "
+        f"is a UK child contact centre. {asked} "
+        "The report may be read by families, social workers, "
         "Cafcass and the Family Court. The child is the primary client.\n\n"
         "Your job is to check, not to rewrite. You do not change the report, write "
-        "replacement text, approve it, or make any decision. You give the "
-        "supervisor findings so they can correct the report themselves.\n\n"
+        "replacement text, approve it, or make any decision. "
+        f"{findings_for}\n\n"
         "How to check:\n"
         "- Check the report against the supervisor's original notes and the "
         "session record, not only against itself. A fluent report is not "
@@ -620,8 +777,7 @@ def _system_prompt() -> str:
         "finding is about (the ids are shown in brackets beside each heading of "
         "the report), or an empty string for the report as a whole.\n\n"
         f"The checks:\n{checklist}\n\n"
-        "Finally, give a summary of two or three sentences for the supervisor: "
-        "whether the report looks ready to submit and what most needs attention. "
+        f"Finally, give a summary of two or three sentences {summary_for} "
         "Add no new facts."
     )
 
@@ -787,6 +943,8 @@ def _uploaded_report_prompt(
 def _session_lines(session: dict) -> str:
     labels = (
         ("reference", "Session reference"),
+        ("family_name", "Family name on the case"),
+        ("requester", "Requester on the case"),
         ("service_type", "Service"),
         ("booked_start", "Booked start"),
         ("booked_end", "Booked end"),

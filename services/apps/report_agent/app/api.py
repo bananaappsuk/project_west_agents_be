@@ -292,7 +292,8 @@ async def quality_check_for_crm(
     payload: QualityCheckRequest,
     x_request_secret: str = Header(default=""),
 ) -> QualityCheckResult:
-    """The supervisor's AI quality check of a report, for the CRM.
+    """The AI quality check of a report, for the CRM: the supervisor's before
+    submitting, or the coordinator's (`stage`) before deciding.
 
     Answers with a checklist -- each check pass, not applicable or issue -- and
     writes nothing: not to the CRM, and not to this service's own database.

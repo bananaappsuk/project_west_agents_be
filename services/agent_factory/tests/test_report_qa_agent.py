@@ -20,6 +20,7 @@ import pytest
 from app import llm, report_qa
 from app.registry import REGISTRY
 from app.report_qa import (
+    COORDINATOR_CHECKS,
     FIELD_HEADINGS,
     QA_CHECK_IDS,
     QA_CHECKS,
@@ -552,3 +553,78 @@ class TestAnUploadedReport:
         prompt = model.calls[0][1]
         assert "uploaded the completed report" not in prompt
         assert "## Overall Observation [observations]" in prompt
+
+
+# ── the coordinator's stage ─────────────────────────────────────────────────
+
+
+class TestTheCoordinatorsStage:
+    """The client's Stage 2: the same rules asked afresh, and four more."""
+
+    IDS = QA_CHECK_IDS + tuple(spec.id for spec in COORDINATOR_CHECKS)
+
+    def _check(self, model, **over):
+        model.answers(
+            QaAnswer(
+                findings=[
+                    QaFinding(check=i, result="pass", reason="checked") for i in self.IDS
+                ],
+                summary="s",
+            )
+        )
+        return check_report_quality({**REPORT, "stage": "coordinator", **over})
+
+    def test_it_answers_the_supervisors_checks_and_its_own(self, model):
+        result = self._check(model)
+        assert tuple(check.check for check in result.checks) == self.IDS
+        system, _ = model.calls[-1]
+        for spec in COORDINATOR_CHECKS:
+            assert f"- {spec.id}: {spec.rule}" in system
+
+    @pytest.mark.parametrize("stage", [None, "supervisor", "something else"])
+    def test_any_other_stage_is_the_supervisors_check(self, model, stage):
+        model.answers(_all("pass"))
+        result = check_report_quality({**REPORT, "stage": stage})
+        assert tuple(check.check for check in result.checks) == QA_CHECK_IDS
+        system, _ = model.calls[-1]
+        assert system == report_qa._system_prompt()
+        assert "case_details" not in system
+
+    def test_it_is_told_who_is_asking_and_that_it_decides_nothing(self, model):
+        self._check(model)
+        system, _ = model.calls[-1]
+        assert "the coordinator has asked you for an independent check" in system
+        assert "before they submit it" not in system
+        assert "Never say that the report is approved" in system
+
+    def test_the_case_details_are_shown_to_it(self, model):
+        self._check(
+            model, session={"family_name": "Testington", "requester": "Sample Council"}
+        )
+        _, report = model.calls[-1]
+        assert "- Family name on the case: Testington" in report
+        assert "- Requester on the case: Sample Council" in report
+
+    def test_empty_template_boxes_are_read_not_asked(self, model):
+        """The model said pass; the boxes say otherwise."""
+        result = self._check(model)
+        found = next(c for c in result.checks if c.check == "template_headings")
+        assert found.result == "issue"
+        assert "Handover" in found.reason and "Goodbyes" not in found.reason
+        full = {field: "Written." for field in FIELD_HEADINGS}
+        result = self._check(model, report=full)
+        found = next(c for c in result.checks if c.check == "template_headings")
+        assert found.result == "pass"
+
+    def test_an_uploaded_reports_headings_are_the_models_to_read(self, model):
+        result = self._check(model, report={}, submitted_report="Handover\nFine.")
+        found = next(c for c in result.checks if c.check == "template_headings")
+        assert (found.result, found.reason) == ("pass", "checked")
+
+    @pytest.mark.parametrize("uploaded", ["", "Nobody came."])
+    def test_the_template_does_not_cover_a_non_attendance_report(self, model, uploaded):
+        result = self._check(
+            model, report_type="NON_ATTENDANCE", submitted_report=uploaded
+        )
+        found = next(c for c in result.checks if c.check == "template_headings")
+        assert found.result == "not_applicable" and found.reason
