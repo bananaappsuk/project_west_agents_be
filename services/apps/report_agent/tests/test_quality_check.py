@@ -159,6 +159,31 @@ class TestWhatIsSent:
         assert (await _post(body, SECRET)).status_code == 200
         assert seen[0]["submitted_report"] == "Handover\nI collected Sam at 10:05."
 
+    async def test_it_is_the_supervisors_check_unless_told_otherwise(
+        self, monkeypatch
+    ) -> None:
+        seen = _factory(monkeypatch)
+        assert (await _post(BODY, SECRET)).status_code == 200
+        assert seen[0]["stage"] == "supervisor"
+        assert seen[0]["session"]["family_name"] == ""
+
+    async def test_the_coordinators_stage_reaches_the_factory(self, monkeypatch) -> None:
+        seen = _factory(monkeypatch)
+        body = {
+            **BODY,
+            "stage": "coordinator",
+            "session": {"family_name": "Testington", "requester": "Sample Council"},
+        }
+        assert (await _post(body, SECRET)).status_code == 200
+        assert seen[0]["stage"] == "coordinator"
+        assert seen[0]["session"]["family_name"] == "Testington"
+        assert seen[0]["session"]["requester"] == "Sample Council"
+
+    async def test_an_unknown_stage_is_refused(self, monkeypatch) -> None:
+        seen = _factory(monkeypatch)
+        assert (await _post({**BODY, "stage": "judge"}, SECRET)).status_code == 422
+        assert seen == []
+
     async def test_an_oversized_uploaded_report_is_refused(self, monkeypatch) -> None:
         seen = _factory(monkeypatch)
         body = {"report": {}, "submitted_report": "x" * 60001}
